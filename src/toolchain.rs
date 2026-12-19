@@ -3,11 +3,11 @@
 pub mod fake;
 pub mod ssh;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -857,9 +857,15 @@ enum Runtime {
     Fake,
 }
 
+/// Most cases sent to a harness ahead of their answers. A harness answers one line at a time,
+/// so this changes no case's outcome, but over ssh one round trip then carries many cases
+/// instead of one: 65,536 lock-step cases at 75 ms took over an hour.
+const REPLAY_WINDOW: usize = 1024;
+
 struct Harness {
     child: Child,
-    input: ChildStdin,
+    // Lines for the writer thread, which never blocks this one on a full pipe.
+    input: Option<mpsc::Sender<String>>,
     lines: Receiver<io::Result<String>>,
     stderr: Receiver<io::Result<Vec<u8>>>,
 }
@@ -871,13 +877,28 @@ impl Harness {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = spawn(&mut command)?;
-        let input = child.stdin.take().expect("piped stdin");
+        let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = drain(
             child.stderr.take().expect("piped stderr"),
             MAX_HARNESS_STDERR,
         );
-        let (sender, lines) = mpsc::sync_channel(1);
+        let (input, pending) = mpsc::channel::<String>();
+        thread::spawn(move || {
+            // Writes what is queued in one go. A harness that stopped reading ends this
+            // thread; the reader sees it stop, and the outcome comes from there.
+            let mut stdin = io::BufWriter::new(stdin);
+            while let Ok(line) = pending.recv() {
+                let mut ok = stdin.write_all(line.as_bytes()).is_ok();
+                while let (true, Ok(line)) = (ok, pending.try_recv()) {
+                    ok = stdin.write_all(line.as_bytes()).is_ok();
+                }
+                if !ok || stdin.flush().is_err() {
+                    break;
+                }
+            }
+        });
+        let (sender, lines) = mpsc::sync_channel(REPLAY_WINDOW);
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
@@ -895,28 +916,28 @@ impl Harness {
         });
         Ok(Self {
             child,
-            input,
+            input: Some(input),
             lines,
             stderr,
         })
     }
 
-    fn exchange(
+    // Queues one case. A harness that has stopped is noticed when its answer is awaited.
+    fn send(&mut self, line: &str) {
+        if let Some(input) = &self.input
+            && input.send(format!("{line}\n")).is_err()
+        {
+            self.input = None;
+        }
+    }
+
+    // Awaits the answer to the oldest case sent and not yet answered, until `deadline`.
+    fn receive(
         &mut self,
-        line: &str,
         result: ScalarType,
-        timeout: Duration,
+        deadline: Instant,
         runtime: Runtime,
     ) -> Result<Outcome> {
-        let deadline = Instant::now() + timeout;
-        // There is only one short case in flight, so the stdin pipe cannot fill.
-        match self.input.write_all(format!("{line}\n").as_bytes()) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
-                return self.stopped(deadline, runtime);
-            }
-            Err(error) => return Err(error.into()),
-        }
         match self
             .lines
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -1040,22 +1061,35 @@ fn replay(
         );
     }
     let mut outcomes = Vec::with_capacity(lines.len());
-    let mut harness = None;
-    for (index, line) in lines.iter().enumerate() {
-        if harness.is_none() {
-            harness = Some(Harness::start(command())?);
-        }
-        let outcome = harness
-            .as_mut()
-            .expect("harness started")
-            .exchange(line, result, timeout, runtime)
-            .with_context(|| format!("replaying case {}", index + 1))?;
-        outcomes.push(outcome);
-        if matches!(
-            outcome,
-            Outcome::Abort | Outcome::Overflow | Outcome::Timeout | Outcome::Crash(_)
-        ) {
-            harness = None;
+    // A harness answers until a case stops it; cases sent after that one go to a new harness.
+    while outcomes.len() < lines.len() {
+        let mut harness = Harness::start(command())?;
+        let mut sent = VecDeque::new();
+        let mut next_line = outcomes.len();
+        let mut answered = Instant::now();
+        loop {
+            while next_line < lines.len() && sent.len() < REPLAY_WINDOW {
+                harness.send(&lines[next_line]);
+                sent.push_back(Instant::now());
+                next_line += 1;
+            }
+            // A case's time starts when the harness can read it: once it was sent and the case
+            // before it was answered, as when cases went one at a time.
+            let start = sent.pop_front().expect("a case in flight").max(answered);
+            let index = outcomes.len();
+            let outcome = harness
+                .receive(result, start + timeout, runtime)
+                .with_context(|| format!("replaying case {}", index + 1))?;
+            answered = Instant::now();
+            outcomes.push(outcome);
+            if outcomes.len() == lines.len()
+                || matches!(
+                    outcome,
+                    Outcome::Abort | Outcome::Overflow | Outcome::Timeout | Outcome::Crash(_)
+                )
+            {
+                break;
+            }
         }
     }
     Ok(outcomes)
@@ -1166,6 +1200,43 @@ done"#;
                 Outcome::Ok(Value::UInt(1)),
             ],
         );
+    }
+
+    // A harness that reads 300 cases before answering any only works if they are sent
+    // without waiting for answers; one at a time, the first case would time out.
+    #[cfg(unix)]
+    #[test]
+    fn cases_are_sent_ahead_of_their_answers_and_answered_in_order() {
+        let script = r#"
+i=0
+while test "$i" -lt 300 && IFS= read -r input; do
+    eval "case_$i=\$input"
+    i=$((i + 1))
+done
+j=0
+while test "$j" -lt "$i"; do
+    eval "printf 'ok %s\n' \"\$case_$j\""
+    j=$((j + 1))
+done
+while IFS= read -r input; do printf 'ok %s\n' "$input"; done"#;
+        let launch = || {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        };
+        let lines: Vec<String> = (0..700).map(|n| (n % 256).to_string()).collect();
+        let outcomes = replay(
+            launch,
+            &lines,
+            ScalarType::U8,
+            Duration::from_secs(5),
+            Runtime::Local,
+        )
+        .unwrap();
+        let expected: Vec<Outcome> = (0..700)
+            .map(|n| Outcome::Ok(Value::UInt(n % 256)))
+            .collect();
+        assert_eq!(outcomes, expected);
     }
 
     #[cfg(unix)]
