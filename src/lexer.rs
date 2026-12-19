@@ -45,14 +45,14 @@ pub struct Token<'a> {
     pub value: Option<String>,
 }
 
-impl Token<'_> {
+impl<'a> Token<'a> {
     /// Byte offset just past the token.
     pub fn end(&self) -> usize {
         self.offset + self.text.len()
     }
 
     /// The identifier, with a raw identifier's `r#` removed.
-    pub fn name(&self) -> Option<&str> {
+    pub fn name(&self) -> Option<&'a str> {
         match self.kind {
             Kind::Ident => Some(self.text),
             Kind::RawIdent => Some(&self.text[2..]),

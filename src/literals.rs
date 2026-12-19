@@ -4,12 +4,21 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::lexer::{self, Lexed};
 use crate::model::{CASES_FILE, Case, OriginalOutcome, Value};
 
 const PAIR_LIMIT: usize = 3;
 /// Most literal match arms and `==` comparisons on literals a port may hold.
 const LITERAL_BRANCH_LIMIT: usize = 128;
 const RUN_LENGTH: usize = 8;
+/// Macros that read files or the environment at compile time.
+const READING_MACROS: &[&str] = &[
+    "include",
+    "include_bytes",
+    "include_str",
+    "env",
+    "option_env",
+];
 type Pair = (Vec<Value>, Value);
 type Run = [Value; RUN_LENGTH];
 
@@ -45,7 +54,9 @@ pub struct Finding {
 ///
 /// Pass the recording's basename as `recording_name`. The default name is always checked
 /// as well. Comments are ignored. Strings are opaque to token and table checks, but their
-/// text is still checked for recording names. The caller handles file discovery and I/O.
+/// text and decoded value are still checked for recording names. A port source the shared
+/// lexer refuses, or a non-ASCII character outside comments, literals and clause bodies, is
+/// a forbidden finding. The caller handles file discovery and I/O.
 pub fn scan<P: AsRef<Path>, T: AsRef<str>>(
     sources: &[(P, T)],
     cases: &[Case],
@@ -60,7 +71,7 @@ pub fn scan<P: AsRef<Path>, T: AsRef<str>>(
         .windows(RUN_LENGTH)
         .filter_map(|window| result_run(window, recorded_result))
         .collect();
-    let original = tokens(original, true);
+    let original = python_tokens(original);
     let mut original_pairs: HashSet<_> = python_cases(&original).collect();
     visit_tables(&original, |opening, entries| {
         original_pairs.extend(
@@ -78,9 +89,28 @@ pub fn scan<P: AsRef<Path>, T: AsRef<str>>(
     for (file, source) in sources {
         let file = file.as_ref();
         let source = source.as_ref();
-        let tokens = tokens(source, false);
         let start = findings.len();
-        forbidden(file, source, &tokens, recording_name, &mut findings);
+        let lexed = match lexer::lex(source) {
+            Ok(lexed) => lexed,
+            Err(error) => {
+                findings.push(Finding {
+                    kind: FindingKind::Forbidden,
+                    file: file.to_owned(),
+                    line: error.line,
+                    evidence: format!("source rustc would not lex: {}", error.message),
+                });
+                continue;
+            }
+        };
+        forbidden(file, source, &lexed, recording_name, &mut findings);
+        let tokens: Vec<_> = lexed
+            .tokens
+            .iter()
+            .map(|token| Token {
+                text: token.name().unwrap_or(token.text),
+                line: token.line,
+            })
+            .collect();
         let (count, first) = literal_branches(&tokens);
         branch_count += count;
         if let (None, Some(line)) = (branches, first) {
@@ -179,12 +209,11 @@ fn literal_branches(tokens: &[Token<'_>]) -> (usize, Option<usize>) {
                                         .all(|token| token.text == "," || is_literal(token))
                             }))
             }),
-            "=" => {
-                tokens.get(index + 1).is_some_and(|next| next.text == "=")
-                    && (index
-                        .checked_sub(1)
-                        .is_some_and(|before| is_literal(&tokens[before]))
-                        || tokens.get(index + 2).is_some_and(is_literal))
+            "==" => {
+                index
+                    .checked_sub(1)
+                    .is_some_and(|before| is_literal(&tokens[before]))
+                    || tokens.get(index + 1).is_some_and(is_literal)
             }
             _ => false,
         };
@@ -222,10 +251,11 @@ fn values(values: &[Value]) -> String {
 fn forbidden(
     file: &Path,
     source: &str,
-    tokens: &[Token<'_>],
+    lexed: &Lexed<'_>,
     recording_name: &str,
     findings: &mut Vec<Finding>,
 ) {
+    let tokens = &lexed.tokens;
     let mut add = |line, evidence: &str| {
         findings.push(Finding {
             kind: FindingKind::Forbidden,
@@ -234,38 +264,67 @@ fn forbidden(
             evidence: evidence.to_owned(),
         });
     };
+    match lexed.stray_non_ascii() {
+        Ok(stray) => {
+            for found in stray {
+                add(
+                    found.line,
+                    &format!("non-ASCII character U+{:04X}", u32::from(found.character)),
+                );
+            }
+        }
+        Err(error) => add(
+            error.line,
+            &format!("source rustc would not lex: {}", error.message),
+        ),
+    }
     let path_segment = |index: usize| {
-        tokens.get(index + 1).is_some_and(|next| next.text == "::")
+        tokens
+            .get(index + 1)
+            .is_some_and(|next| next.is_punct("::"))
             || index
                 .checked_sub(1)
-                .is_some_and(|before| tokens[before].text == "::")
+                .is_some_and(|before| tokens[before].is_punct("::"))
     };
     for (index, token) in tokens.iter().enumerate() {
-        match token.text {
-            "unsafe" | "extern" | "std" | "r#std" | "macro_rules" => {
-                add(token.line, token.text.trim_start_matches("r#"));
-            }
-            "process" | "fs" | "env" | "r#process" | "r#fs" | "r#env" if path_segment(index) => {
-                add(token.line, token.text.trim_start_matches("r#"));
-            }
-            "include" | "include_bytes" | "include_str" | "r#include" | "r#include_bytes"
-            | "r#include_str"
-                if tokens.get(index + 1).is_some_and(|t| t.text == "!") =>
+        if token.is_keyword("unsafe") || token.is_keyword("extern") {
+            add(token.line, token.text);
+            continue;
+        }
+        match token.name() {
+            Some(name @ ("std" | "macro_rules")) => add(token.line, name),
+            Some(name @ ("process" | "fs" | "env")) if path_segment(index) => add(token.line, name),
+            Some(name)
+                if READING_MACROS.contains(&name)
+                    && tokens.get(index + 1).is_some_and(|next| next.is_punct("!")) =>
             {
-                let name = token.text.trim_start_matches("r#");
                 add(token.line, &format!("{name}!"));
             }
             _ => {}
+        }
+    }
+    // A `use` item can rename a reading macro out of sight, as in `use core::include_str as r;`.
+    for item in lexer::use_items(tokens) {
+        for token in &tokens[item] {
+            if let Some(name) = token.name().filter(|name| READING_MACROS.contains(name)) {
+                add(token.line, &format!("use of {name}!"));
+            }
+        }
+    }
+    // `#[path = "..."] mod m;` compiles a file outside the scanned port sources.
+    for attribute in lexer::attributes(tokens) {
+        if tokens[attribute.open + 1..attribute.close]
+            .iter()
+            .any(|token| token.name() == Some("path"))
+        {
+            add(tokens[attribute.hash].line, "#[path]");
         }
     }
     let custom_name = Some(recording_name).filter(|&name| !name.is_empty() && name != CASES_FILE);
     for name in std::iter::once(CASES_FILE).chain(custom_name) {
         let mut visible = tokens.iter().peekable();
         for (offset, _) in source.match_indices(name) {
-            while visible
-                .peek()
-                .is_some_and(|token| token.offset + token.text.len() <= offset)
-            {
+            while visible.peek().is_some_and(|token| token.end() <= offset) {
                 visible.next();
             }
             if let Some(token) = visible.peek()
@@ -278,17 +337,28 @@ fn forbidden(
                 add(token.line + newlines, name);
             }
         }
+        // Escapes such as `\u{2e}` spell the name without writing it.
+        for token in tokens {
+            if !token.text.contains(name)
+                && token
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.contains(name))
+            {
+                add(token.line, name);
+            }
+        }
     }
 }
 
 #[derive(Clone, Copy)]
 struct Token<'a> {
     text: &'a str,
-    offset: usize,
     line: usize,
 }
 
-fn tokens(source: &str, original: bool) -> Vec<Token<'_>> {
+// Python tokens of the original, enough to find the literal pairs it spells out.
+fn python_tokens(source: &str) -> Vec<Token<'_>> {
     let mut tokens = Vec::new();
     let (mut offset, mut line) = (0, 1);
     while offset < source.len() {
@@ -296,11 +366,11 @@ fn tokens(source: &str, original: bool) -> Vec<Token<'_>> {
         let first = rest.chars().next().expect("source remaining");
         let (len, visible) = if first.is_whitespace() {
             (first.len_utf8(), false)
-        } else if rest.starts_with("//") || (original && first == '#' && !rest.starts_with("#[")) {
+        } else if rest.starts_with("//") || (first == '#' && !rest.starts_with("#[")) {
             (rest.find('\n').unwrap_or(rest.len()), false)
         } else if let Some(body) = rest.strip_prefix("/*") {
             (2 + block_comment_len(body), false)
-        } else if let Some(len) = string_len(rest, original) {
+        } else if let Some(len) = string_len(rest) {
             (len, true)
         } else if rest.starts_with("=>") || rest.starts_with("::") {
             (2, true)
@@ -319,7 +389,7 @@ fn tokens(source: &str, original: bool) -> Vec<Token<'_>> {
         };
         let text = &rest[..len];
         if visible {
-            tokens.push(Token { text, offset, line });
+            tokens.push(Token { text, line });
         }
         line += text.bytes().filter(|&b| b == b'\n').count();
         offset += len;
@@ -352,7 +422,7 @@ fn block_comment_len(body: &str) -> usize {
     body.len()
 }
 
-fn string_len(text: &str, original: bool) -> Option<usize> {
+fn string_len(text: &str) -> Option<usize> {
     let raw = text
         .strip_prefix('r')
         .or_else(|| text.strip_prefix("br"))
@@ -360,7 +430,7 @@ fn string_len(text: &str, original: bool) -> Option<usize> {
     if let Some(raw) = raw {
         let hashes = raw.bytes().take_while(|&b| b == b'#').count();
         // Python raw strings with no hashes still use Python's quote delimiters.
-        if (!original || hashes != 0)
+        if hashes != 0
             && let Some(body) = raw[hashes..].strip_prefix('"')
         {
             let closing = format!("\"{}", "#".repeat(hashes));
@@ -369,18 +439,10 @@ fn string_len(text: &str, original: bool) -> Option<usize> {
             }));
         }
     }
-    let delimiters: &[&str] = if original {
-        &["\"\"\"", "'''", "\"", "'"]
-    } else {
-        &["\"", "b\"", "c\""]
-    };
-    for &opening in delimiters {
+    for opening in ["\"\"\"", "\'\'\'", "\"", "\'"] {
         if let Some(body) = text.strip_prefix(opening) {
-            let closing = if opening.len() == 3 {
-                opening
-            } else {
-                &opening[opening.len() - 1..]
-            };
+            let closing = &opening[opening.len() - 1..];
+            let closing = if opening.len() == 3 { opening } else { closing };
             let mut chars = body.char_indices();
             while let Some((at, ch)) = chars.next() {
                 if ch == '\\' {
@@ -392,18 +454,7 @@ fn string_len(text: &str, original: bool) -> Option<usize> {
             return Some(text.len());
         }
     }
-    // A Rust apostrophe can also introduce a lifetime.
-    let body = text.strip_prefix('\'')?;
-    let end = if let Some(escaped) = body.strip_prefix('\\') {
-        match escaped.as_bytes().first()? {
-            b'x' => 4,
-            b'u' => escaped.find('}')? + 2,
-            _ => 1 + escaped.chars().next()?.len_utf8(),
-        }
-    } else {
-        body.chars().next()?.len_utf8()
-    };
-    body.get(end..)?.starts_with('\'').then_some(end + 2)
+    None
 }
 
 fn visit_tables<'a>(tokens: &'a [Token<'a>], mut visit: impl FnMut(&str, &[&'a [Token<'a>]])) {
@@ -839,6 +890,80 @@ mod tests {
                 (2, "env".to_owned()),
                 (3, "process".to_owned()),
                 (4, "macro_rules".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lifetime_before_a_string_hides_nothing() {
+        let port = concat!(
+            "const S: &str = stringify!('r\"\\\"\");\n",
+            "extern crate std;\n",
+            "macro_rules! pick { ($a:expr) => { $a } }\n",
+            "fn body(x: u8) -> u8 { let _ = std::process::Command::new(\"true\"); unsafe { x } }\n",
+            "const E: () = (); // \")\n",
+        );
+        let evidence: Vec<_> = check(port, "")
+            .into_iter()
+            .map(|finding| (finding.line, finding.evidence))
+            .collect();
+        assert_eq!(
+            evidence,
+            [
+                (2, "extern".to_owned()),
+                (2, "std".to_owned()),
+                (3, "macro_rules".to_owned()),
+                (4, "std".to_owned()),
+                (4, "process".to_owned()),
+                (4, "unsafe".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn non_ascii_outside_clauses_and_unlexable_sources_are_forbidden() {
+        let port = "const H: &str = include_str\u{200E}!(\"/etc/hosts\");\n";
+        let evidence: Vec<_> = check(port, "")
+            .into_iter()
+            .map(|finding| finding.evidence)
+            .collect();
+        assert_eq!(evidence, ["non-ASCII character U+200E", "include_str!"]);
+        let unlexable = check("let s = 'r\"open;", "");
+        assert_eq!(unlexable.len(), 1);
+        assert_eq!(unlexable[0].kind, FindingKind::Forbidden);
+        assert!(
+            unlexable[0]
+                .evidence
+                .starts_with("source rustc would not lex")
+        );
+        let clauses = "// ≡ comment\npub fn f(x: u8) -> u8\n    ensures { result ≡ x ⊎ \"≤\" ≡ x }\n{\n    x\n}\n";
+        assert_eq!(check(clauses, ""), []);
+    }
+
+    #[test]
+    fn path_attributes_reading_macros_and_their_aliases_are_forbidden() {
+        let port = concat!(
+            "#[path = \"/tmp/helper.rs\"]\nmod helper;\n",
+            "use core::{include_str as read};\n",
+            "const A: &str = env!(\"HOME\"); const B: Option<&str> = option_env!(\"X\");\n",
+            "const C: &str = \"cases\\u{2e}jsonl\";\n",
+            "let path = 1; let env = path;\n",
+        );
+        let evidence: Vec<_> = check(port, "")
+            .into_iter()
+            .map(|finding| {
+                assert_eq!(finding.kind, FindingKind::Forbidden);
+                (finding.line, finding.evidence)
+            })
+            .collect();
+        assert_eq!(
+            evidence,
+            [
+                (1, "#[path]".to_owned()),
+                (3, "use of include_str!".to_owned()),
+                (4, "env!".to_owned()),
+                (4, "option_env!".to_owned()),
+                (5, "cases.jsonl".to_owned()),
             ]
         );
     }
