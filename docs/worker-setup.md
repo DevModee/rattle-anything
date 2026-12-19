@@ -39,7 +39,7 @@ checked = "off"
 | `timeout_s` | invocation timeout in seconds, default 300, at most 86400; a replayed case gets at most 10 s |
 | `checked` | `off` (default) or `take`; `take` trusts prechecked proofs and the verdict says so |
 
-Paths must be absolute, match `[A-Za-z0-9._/-]`, contain no `..` and resolve under `workdir`. For ssh, `host`, `rattle_root` and `workdir` are required.
+Paths must be absolute, match `[A-Za-z0-9._/-]` and contain no `..`; staged paths must also resolve under `workdir`, while `rattle_root` may live elsewhere. For ssh, `host`, `rattle_root` and `workdir` are required; for local, `rattle_root` is required and `workdir` defaults to the system temporary directory.
 
 ### Named profiles
 

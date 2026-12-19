@@ -10,7 +10,12 @@ Scope is deliberately narrow: pure deterministic functions over `u8`, `u16`, `u3
 
 ## Try it without Rattle
 
-`selftest` needs no worker. It runs one honest port and ten cheats through the gate on a **fake** toolchain, which compiles with a local `rustc` and really replays the port, but proves nothing:
+`selftest` needs no worker. It runs one honest port and ten cheats through the gate on a **fake** toolchain, which compiles with a local `rustc` and really replays the port, but proves nothing. It needs `rustc` and `python3` on `PATH`:
+
+```sh
+rattle-anything selftest      # installed
+cargo run -q -- selftest      # from a clone
+```
 
 ```text
 scenario         must fail              failed             result
@@ -45,7 +50,7 @@ cargo install --path .
 or straight from git:
 
 ```sh
-cargo install --git <repository-url>
+cargo install --git https://github.com/fatihuzuntas/rattle-anything
 ```
 
 ## Commands
