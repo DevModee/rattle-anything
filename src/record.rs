@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn record_exits_one_on_nondeterministic_originals() {
-        // 1. Cross-process nondeterminism (OS PID / randomness).
+        // 1. Nondeterminism from OS randomness; 16 cases cannot all repeat by chance.
         let temp1 = tempfile::tempdir().unwrap();
         write_project(
             temp1.path(),
@@ -349,7 +349,7 @@ mod tests {
             "original/rand.py",
             "f",
             "(x: u8) -> u8",
-            "import os\ndef f(x):\n    return (x + os.getpid()) % 256\n",
+            "import os\ndef f(x):\n    return os.urandom(1)[0]\n",
         );
         let args = RecordArgs {
             cases: 16,
