@@ -204,7 +204,9 @@ fn compare(global: &Global, args: &CompareArgs, output: &mut impl Write) -> Resu
 fn verification(worker: WorkerKind, mode: BuildMode, build: &BuildReport) -> Verification {
     if worker == WorkerKind::Fake {
         Verification::Simulated
-    } else if mode == BuildMode::Proved && build.success && build.real_proved {
+    } else if mode != BuildMode::Proved {
+        Verification::Unproved
+    } else if build.success && build.real_proved {
         Verification::Proved
     } else {
         Verification::Failed
@@ -543,7 +545,7 @@ mod tests {
         };
         assert_eq!(
             verification(WorkerKind::Local, BuildMode::Unproved, &build),
-            Verification::Failed
+            Verification::Unproved
         );
         assert_eq!(
             verification(WorkerKind::Local, BuildMode::Proved, &build),

@@ -12,7 +12,8 @@ Reports carry two separate statuses.
 - `proved`: a full proved `//harness:harness` build on a real worker succeeded. From a plain `gate`, it also means the contracts are frozen and that binary was the one replayed; only then does it mean Rattle proved the accepted contracts for the port. `compare --proved` and `prove` print `proved` for the build alone, without those two conditions.
 - `trial`: `prove --only` ran a development target. Printed as `TRIAL — no verdict`.
 - `simulated`: the fake toolchain was used, or `gate --simulated` was requested (on any worker). Printed as `SIMULATED — nothing was proved`. `gate --simulated` writes no status.
-- `failed`: no successful real proved build backs this report. Either the proved build failed, or the command ran an unproved build, such as `compare` without `--proved`.
+- `unproved`: a real worker ran an unproved build, as `compare` without `--proved` does. Printed as `UNPROVED — no proof was attempted`.
+- `failed`: a proved build was requested and did not succeed on a real worker.
 
 ## Never claimed
 

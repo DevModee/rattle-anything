@@ -71,7 +71,7 @@ See [docs/how-it-works.md](docs/how-it-works.md) for the pipeline, [docs/worker-
 Every run reports two separate statuses:
 
 - `behavior: pass|fail`: whether the port agrees with the original on recorded and held-out inputs.
-- `verification: proved|trial|simulated|failed`: whether Rattle proved the contracts.
+- `verification: proved|trial|simulated|unproved|failed`: whether Rattle proved the contracts.
 
 What follows from that:
 

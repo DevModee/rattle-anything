@@ -11,6 +11,8 @@ use crate::manifest::Checked;
 pub const SIMULATED: &str = "SIMULATED — nothing was proved";
 /// Message for a prefix-only proof trial.
 pub const TRIAL: &str = "TRIAL — no verdict";
+/// Message for a real worker's build that skipped proof checking.
+pub const UNPROVED: &str = "UNPROVED — no proof was attempted";
 /// Scope of both the behavior checks and the proof verdict.
 pub const NOT_PROVED: &str = "not proved: equivalence with the original";
 
@@ -43,6 +45,8 @@ pub enum Verification {
     Trial,
     /// Verification ran through the fake toolchain.
     Simulated,
+    /// A real worker ran an unproved build, as `compare` without `--proved`.
+    Unproved,
     /// A proved build was missing or failed.
     Failed,
 }
@@ -52,6 +56,7 @@ impl Verification {
         match self {
             Self::Trial => Some(TRIAL),
             Self::Simulated => Some(SIMULATED),
+            Self::Unproved => Some(UNPROVED),
             Self::Proved | Self::Failed => None,
         }
     }
@@ -63,6 +68,7 @@ impl fmt::Display for Verification {
             Self::Proved => "proved",
             Self::Trial => "trial",
             Self::Simulated => "simulated",
+            Self::Unproved => "unproved",
             Self::Failed => "failed",
         })
     }
@@ -134,6 +140,7 @@ mod tests {
     fn honesty_constants_are_public_contracts() {
         assert_eq!(SIMULATED, "SIMULATED — nothing was proved");
         assert_eq!(TRIAL, "TRIAL — no verdict");
+        assert_eq!(UNPROVED, "UNPROVED — no proof was attempted");
         assert_eq!(NOT_PROVED, "not proved: equivalence with the original");
     }
 
@@ -144,6 +151,7 @@ mod tests {
                 (Verification::Proved, "proved", None),
                 (Verification::Trial, "trial", Some(TRIAL)),
                 (Verification::Simulated, "simulated", Some(SIMULATED)),
+                (Verification::Unproved, "unproved", Some(UNPROVED)),
                 (Verification::Failed, "failed", None),
             ] {
                 let report = Report::new(behavior, verification);
