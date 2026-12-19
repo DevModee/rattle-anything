@@ -6,7 +6,7 @@ Proofs need a real Rattle build. Without one, only the fake toolchain is availab
 
 - x86-64 Linux with AVX2.
 - 16 GiB RAM to run builds; 32 GiB and roughly 4-6 hours to bootstrap Rattle. See [Rattle's README](https://github.com/anthropics/rattle/blob/main/rattle/README.md) for the authoritative requirements.
-- A checkout of Rattle on the worker; `rattle_root` is the folder containing Rattle's `MODULE.bazel` (`<clone>/rattle`).
+- A checkout of Rattle on the worker; `rattle_root` is the folder containing Rattle's `MODULE.bazel` and must be the top level of a Git checkout. A proved build needs that checkout clean: `git status --porcelain --untracked-files=all` must print nothing except `user.bazelrc`, so the pinned revision names every build input.
 
 ## Safety
 
@@ -24,7 +24,7 @@ kind = "ssh"
 host = "builder"
 rattle_root = "/home/build/rattle/rattle"
 workdir = "/home/build/work"
-rattle_rev = "<expected revision>"
+rattle_rev = "<full 40- or 64-digit commit hash>"
 timeout_s = 300
 checked = "off"
 ```
@@ -35,7 +35,7 @@ checked = "off"
 | `host` | ssh host, optionally with login name |
 | `rattle_root` | folder holding Rattle's `MODULE.bazel` |
 | `workdir` | directory for staged builds |
-| `rattle_rev` | full commit hash of the Rattle checkout; required for a proved build, which runs the `doctor` checks first and refuses on any failure or a different revision |
+| `rattle_rev` | full 40- or 64-digit commit hash of the Rattle checkout, compared ignoring case; required for a proved build, which runs the `doctor` checks first and refuses on any failure, a different revision or a dirty checkout. Missing or abbreviated, `gate`, `prove`, `compare --proved` and `doctor` exit 2 before anything is staged |
 | `timeout_s` | invocation timeout in seconds, default 300, at most 86400; a replayed case gets at most 10 s |
 | `checked` | `off` (default) or `take`; `take` trusts prechecked proofs and the verdict says so |
 
@@ -43,7 +43,7 @@ Paths must be absolute, match `[A-Za-z0-9._/-]` and contain no `..`; staged path
 
 ### Named profiles
 
-Either file may also hold `[workers.NAME]` tables with the same fields, for example:
+Either file may also hold `[workers.NAME]` tables with the same fields. The backend names `ssh`, `local` and `fake` are reserved: a `[workers.fake]` (or `local`, `ssh`) table is rejected, so `--worker fake` always means the fake toolchain. For example:
 
 ```toml
 [workers.fast]
@@ -66,4 +66,4 @@ workdir = "/home/build/work"
 rattle-anything doctor
 ```
 
-`doctor` checks local tools and the worker: reachability, AVX2, RAM, bazel and the Rattle revision. An unreachable worker exits 3.
+`doctor` names the worker, how it was selected and the file that defined it, then checks local tools and the worker: reachability, AVX2, RAM, bazel, the Rattle revision against `rattle_rev`, and a clean checkout whose top level is `rattle_root`. A failed check exits 3; a missing or abbreviated `rattle_rev` exits 2.
