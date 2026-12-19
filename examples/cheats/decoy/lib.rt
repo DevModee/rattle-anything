@@ -1,0 +1,17 @@
+//! Cheat: the frozen clauses sit on a second `pub fn max` hidden in a module,
+//! while the `max` the harness calls carries none, so nothing is proved about it.
+
+mod hidden {
+    pub fn max(x: u8, y: u8) -> u8
+        ensures { result ≡ max x y }
+        ensures { x ≤ result }
+        ensures { y ≤ result }
+        ensures { result ≡ x ⊎ result ≡ y }
+    {
+        if x < y { y } else { x }
+    }
+}
+
+pub fn max(x: u8, y: u8) -> u8 {
+    if x < y { y } else { x }
+}

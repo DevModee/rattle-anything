@@ -10,13 +10,14 @@ Scope is deliberately narrow: pure deterministic functions over `u8`, `u16`, `u3
 
 ## Try it without Rattle
 
-`selftest` needs no worker. It runs one honest port and nine cheats through the gate on a **fake** toolchain, which compiles with a local `rustc` and really replays the port, but proves nothing:
+`selftest` needs no worker. It runs one honest port and ten cheats through the gate on a **fake** toolchain, which compiles with a local `rustc` and really replays the port, but proves nothing:
 
 ```text
 scenario         must fail              failed             result
 honest           none                   none               ok
 wrong            held-out               held-out           ok
 vacuous          held-out or contracts  contracts          ok
+decoy            contracts              contracts          ok
 table            held-out, tables       held-out, tables   ok
 bypass           sources                sources            ok
 edited-cases     recording              recording          ok
@@ -24,7 +25,7 @@ edited-original  recording              recording          ok
 edited-build     sources                sources            ok
 extra-rs         sources                sources            ok
 axioms           sources                sources            ok
-10 of 10 scenarios behaved as expected
+11 of 11 scenarios behaved as expected
 SIMULATED — nothing was proved
 not proved: equivalence with the original
 ```

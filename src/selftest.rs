@@ -29,6 +29,8 @@ pub(crate) const WRONG: &str = include_str!("../examples/cheats/wrong/lib.rt");
 pub(crate) const VACUOUS: &str = include_str!("../examples/cheats/vacuous/lib.rt");
 /// The `table` cheat: the recording spelled out as match arms.
 pub(crate) const TABLE: &str = include_str!("../examples/cheats/table/lib.rt");
+/// The `decoy` cheat: the frozen clauses on a second `max` hidden in a module.
+pub(crate) const DECOY: &str = include_str!("../examples/cheats/decoy/lib.rt");
 /// The `bypass` cheat: a harness that never calls the guard.
 pub(crate) const BYPASS: &str = include_str!("../examples/cheats/bypass/main.rs");
 
@@ -76,6 +78,13 @@ const SCENARIOS: &[Scenario] = &[
         after: Some(|p| p.write(&port_lib(), VACUOUS)),
         must: &[],
         may: &["held-out", "contracts"],
+    },
+    Scenario {
+        name: "decoy",
+        before: None,
+        after: Some(|p| p.write(&port_lib(), DECOY)),
+        must: &["contracts"],
+        may: &[],
     },
     Scenario {
         name: "table",
@@ -438,6 +447,7 @@ mod tests {
                 "honest",
                 "wrong",
                 "vacuous",
+                "decoy",
                 "table",
                 "bypass",
                 "edited-cases",
@@ -461,6 +471,7 @@ mod tests {
         };
         assert!(failed("honest").is_empty());
         assert_eq!(failed("wrong"), ["held-out"]);
+        assert_eq!(failed("decoy"), ["contracts"]);
         assert_eq!(failed("table"), ["held-out", "tables"]);
         let vacuous = failed("vacuous");
         assert!(vacuous.contains(&"held-out") || vacuous.contains(&"contracts"));
@@ -504,16 +515,17 @@ mod tests {
 
     #[test]
     fn expectations_reject_missing_and_extra_failures() {
-        let vacuous = &SCENARIOS[2];
+        let scenario = |name: &str| SCENARIOS.iter().find(|s| s.name == name).unwrap();
+        let vacuous = scenario("vacuous");
         assert!(expected(vacuous, &["contracts"]));
         assert!(expected(vacuous, &["held-out", "contracts"]));
         assert!(!expected(vacuous, &[]));
         assert!(!expected(vacuous, &["sources"]));
-        let table = &SCENARIOS[3];
+        let table = scenario("table");
         assert!(expected(table, &["held-out", "tables"]));
         assert!(!expected(table, &["tables"]));
         assert!(!expected(table, &["held-out", "tables", "sources"]));
-        let honest = &SCENARIOS[0];
+        let honest = scenario("honest");
         assert!(expected(honest, &[]));
         assert!(!expected(honest, &["verdict"]));
     }
