@@ -1,7 +1,557 @@
-//! Stub: not implemented yet.
+//! Project configuration, worker selection, and recording fingerprints.
 
-use crate::cli::{Global, InitArgs, not_implemented};
+use std::collections::BTreeMap;
+use std::env;
+use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 
-pub fn init(_g: &Global, _a: &InitArgs) -> anyhow::Result<i32> {
-    not_implemented("init")
+use anyhow::{Context, Result, anyhow, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::cli::{EXIT_PASS, EXIT_USAGE, Global, InitArgs, Lang};
+use crate::model::{Sig, is_identifier};
+
+/// Project manifest filename.
+pub const MANIFEST_FILE: &str = "rattle-anything.toml";
+/// Recording lock filename. Its contents are JSON.
+pub const LOCK_FILE: &str = "rattle-anything.lock";
+/// User configuration path relative to the home directory.
+pub const USER_CONFIG: &str = ".config/rattle-anything/config.toml";
+/// Environment variable selecting a worker name or kind.
+pub const WORKER_ENV: &str = "RATTLE_ANYTHING_WORKER";
+
+/// How to invoke the original function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceLang {
+    /// Run a Python function.
+    Python,
+    /// Run an executable using the JSONL case protocol.
+    Cmd,
+}
+
+/// A project manifest loaded from `rattle-anything.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    /// The language or protocol used by the original.
+    pub lang: SourceLang,
+    /// Original source or executable path, relative to the project if needed.
+    pub file: PathBuf,
+    /// Function name, stored under `fn`.
+    #[serde(rename = "fn")]
+    pub func: String,
+    /// Signature of the original and the port.
+    pub sig: Sig,
+    /// Optional default worker for this project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerConfig>,
+    /// Named worker profiles, selected by the CLI or environment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workers: BTreeMap<String, WorkerConfig>,
+}
+
+impl Manifest {
+    /// Loads and validates a project's manifest.
+    pub fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join(MANIFEST_FILE);
+        let text =
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let manifest: Self =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        manifest
+            .validate()
+            .with_context(|| format!("validating {}", path.display()))?;
+        Ok(manifest)
+    }
+
+    /// Creates the project directory and writes a new manifest exclusively.
+    pub fn create(&self, dir: &Path) -> Result<PathBuf> {
+        self.validate()?;
+        let data = toml::to_string_pretty(self)?;
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let path = dir.join(MANIFEST_FILE);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("creating {} (it must not already exist)", path.display()))?;
+        if let Err(error) = file.write_all(data.as_bytes()) {
+            drop(file);
+            fs::remove_file(&path).with_context(|| {
+                format!(
+                    "removing partial manifest {} after write failed: {error}",
+                    path.display()
+                )
+            })?;
+            return Err(error).with_context(|| format!("writing {}", path.display()));
+        }
+        Ok(path)
+    }
+
+    /// Resolves the source file relative to the project directory.
+    pub fn original_path(&self, dir: &Path) -> PathBuf {
+        dir.join(&self.file)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            is_identifier(&self.func),
+            "invalid function name {:?}",
+            self.func
+        );
+        ensure!(
+            !self.file.as_os_str().is_empty(),
+            "original file path is empty"
+        );
+        Ok(())
+    }
+}
+
+/// Implements the `init` subcommand.
+pub fn init(global: &Global, args: &InitArgs) -> Result<i32> {
+    let (Some(lang), Some(file), Some(func), Some(sig)) =
+        (args.lang, &args.file, &args.func, &args.sig)
+    else {
+        eprintln!("error: init requires --lang, --file, --fn, and --sig");
+        return Ok(EXIT_USAGE);
+    };
+    let manifest = Manifest {
+        lang: match lang {
+            Lang::Python => SourceLang::Python,
+            Lang::Cmd => SourceLang::Cmd,
+        },
+        file: file.clone(),
+        func: func.clone(),
+        sig: sig.parse()?,
+        worker: None,
+        workers: BTreeMap::new(),
+    };
+    let dir = global
+        .dir
+        .as_deref()
+        // The lead-owned CLI currently uses the same Clap ID for both directories.
+        .filter(|base| *base != args.dir)
+        .map_or_else(|| args.dir.clone(), |base| base.join(&args.dir));
+    let path = manifest.create(&dir)?;
+    if global.json {
+        println!("{}", serde_json::json!({"manifest": path}));
+    } else {
+        println!("Created {}", path.display());
+    }
+    Ok(EXIT_PASS)
+}
+
+/// Where the toolchain runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerKind {
+    /// A remote toolchain reached over SSH.
+    Ssh,
+    /// A real toolchain on the local machine.
+    Local,
+    /// The simulator, which cannot produce a proved verdict.
+    Fake,
+}
+
+impl WorkerKind {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "ssh" => Some(Self::Ssh),
+            "local" => Some(Self::Local),
+            "fake" => Some(Self::Fake),
+            _ => None,
+        }
+    }
+}
+
+/// Bazel's checked-proof mode for a real build.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Checked {
+    /// Check proofs in the build.
+    #[default]
+    Off,
+    /// Trust prechecked proofs for targets that provide them.
+    Take,
+}
+
+impl Checked {
+    /// Returns the value for Bazel's `--define checked` flag.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Take => "take",
+        }
+    }
+}
+
+/// Fields supported in a `[worker]` configuration table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerConfig {
+    /// Toolchain backend.
+    pub kind: WorkerKind,
+    /// SSH host, optionally including a login name.
+    pub host: Option<String>,
+    /// Rattle module root, which contains Rattle's MODULE.bazel.
+    pub rattle_root: Option<PathBuf>,
+    /// Worker directory for staged builds.
+    pub workdir: Option<PathBuf>,
+    /// Expected revision of the Rattle checkout.
+    pub rattle_rev: Option<String>,
+    /// Invocation timeout in seconds. Defaults to 300.
+    #[serde(default = "worker_timeout")]
+    pub timeout_s: u64,
+    /// Checked-proof mode. Defaults to off.
+    #[serde(default)]
+    pub checked: Checked,
+}
+
+const fn worker_timeout() -> u64 {
+    300
+}
+
+impl WorkerConfig {
+    /// Creates a worker configuration with the default timeout and proof mode.
+    pub fn new(kind: WorkerKind) -> Self {
+        Self {
+            kind,
+            host: None,
+            rattle_root: None,
+            workdir: None,
+            rattle_rev: None,
+            timeout_s: worker_timeout(),
+            checked: Checked::default(),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct WorkerTables {
+    worker: Option<WorkerConfig>,
+    #[serde(default)]
+    workers: BTreeMap<String, WorkerConfig>,
+}
+
+impl WorkerTables {
+    fn load(path: &Path) -> Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    fn select(mut self, name: Option<&str>) -> Option<WorkerConfig> {
+        let Some(name) = name else {
+            return self.worker;
+        };
+        let kind = WorkerKind::from_name(name);
+        self.workers
+            .remove(name)
+            .or_else(|| self.worker.filter(|worker| Some(worker.kind) == kind))
+    }
+}
+
+/// Resolves a worker from the environment, CLI, project, or user configuration.
+///
+/// `RATTLE_ANYTHING_WORKER` takes priority over the CLI selection. Project configuration
+/// takes priority over user configuration. Named profiles live under `[workers.NAME]`.
+/// A backend name may select a matching default worker or use that backend's defaults.
+pub fn load_worker(dir: &Path, requested: Option<&str>) -> Result<WorkerConfig> {
+    let override_name = match env::var(WORKER_ENV) {
+        Ok(name) => Some(name),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error).context(WORKER_ENV),
+    };
+    let home = env::var_os("HOME").map(PathBuf::from);
+    resolve_worker(dir, home.as_deref(), requested, override_name.as_deref())
+}
+
+fn resolve_worker(
+    dir: &Path,
+    home: Option<&Path>,
+    requested: Option<&str>,
+    override_name: Option<&str>,
+) -> Result<WorkerConfig> {
+    let name = override_name.or(requested);
+    ensure!(name != Some(""), "worker selection is empty");
+    let mut worker = WorkerTables::load(&dir.join(MANIFEST_FILE))?.select(name);
+    if worker.is_none()
+        && let Some(home) = home
+    {
+        worker = WorkerTables::load(&home.join(USER_CONFIG))?.select(name);
+    }
+    if worker.is_none() {
+        worker = name.and_then(WorkerKind::from_name).map(WorkerConfig::new);
+    }
+    let worker = worker.ok_or_else(|| match name {
+        Some(name) => anyhow!("unknown worker {name:?}"),
+        None => anyhow!("no [worker] configured in {MANIFEST_FILE} or ~/{USER_CONFIG}"),
+    })?;
+    ensure!(worker.timeout_s > 0, "worker timeout_s must be positive");
+    Ok(worker)
+}
+
+/// Raw SHA-256 rendered as lowercase hexadecimal.
+pub fn sha256(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
+}
+
+/// Fingerprints binding a recording to its inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lock {
+    /// SHA-256 of the exact cases.jsonl bytes.
+    pub cases_sha256: String,
+    /// SHA-256 of the original source or executable.
+    pub original_sha256: String,
+    /// SHA-256 of the canonical signature string.
+    pub signature_sha256: String,
+    /// SHA-256 of the recording driver's bytes.
+    pub driver_sha256: String,
+    /// Seed used by the recording, stored as a JSON unsigned integer.
+    pub seed: u64,
+    /// SHA-256 of the seed expressed as unsigned decimal UTF-8.
+    pub seed_sha256: String,
+}
+
+impl Lock {
+    /// Computes the recording lock from the exact input bytes and the parsed signature.
+    pub fn new(cases: &[u8], original: &[u8], sig: &Sig, driver: &[u8], seed: u64) -> Self {
+        Self {
+            cases_sha256: sha256(cases),
+            original_sha256: sha256(original),
+            signature_sha256: sha256(sig.to_string().as_bytes()),
+            driver_sha256: sha256(driver),
+            seed,
+            seed_sha256: sha256(seed.to_string().as_bytes()),
+        }
+    }
+
+    /// Reads the project's persisted recording lock.
+    pub fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join(LOCK_FILE);
+        let data = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_slice(&data).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    /// Lists which recording inputs have changed compared with a recomputed lock.
+    pub fn stale_fields(&self, current: &Self) -> Vec<&'static str> {
+        [
+            ("cases", self.cases_sha256 != current.cases_sha256),
+            ("original", self.original_sha256 != current.original_sha256),
+            (
+                "signature",
+                self.signature_sha256 != current.signature_sha256,
+            ),
+            ("driver", self.driver_sha256 != current.driver_sha256),
+            (
+                "seed",
+                self.seed != current.seed || self.seed_sha256 != current.seed_sha256,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(field, differs)| differs.then_some(field))
+        .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{Cli, dispatch};
+    use clap::Parser;
+
+    #[test]
+    fn init_writes_manifest_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("project");
+        let cli = Cli::try_parse_from([
+            "rattle-anything",
+            "init",
+            dir.to_str().unwrap(),
+            "--lang",
+            "python",
+            "--file",
+            "original/max.py",
+            "--fn",
+            "max",
+            "--sig",
+            "(x: u8, y: u8) -> u8",
+        ])
+        .unwrap();
+        assert_eq!(dispatch(&cli).unwrap(), EXIT_PASS);
+        let path = dir.join(MANIFEST_FILE);
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            concat!(
+                "lang = \"python\"\n",
+                "file = \"original/max.py\"\n",
+                "fn = \"max\"\n",
+                "sig = \"(x: u8, y: u8) -> u8\"\n",
+            )
+        );
+        let manifest = Manifest::load(&dir).unwrap();
+        assert_eq!(manifest.lang, SourceLang::Python);
+        assert_eq!(manifest.original_path(&dir), dir.join("original/max.py"));
+        assert_eq!(
+            toml::from_str::<Manifest>(&toml::to_string(&manifest).unwrap()).unwrap(),
+            manifest
+        );
+
+        let error = dispatch(&cli).unwrap_err();
+        assert!(error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::AlreadyExists)
+        }));
+        assert_eq!(fs::read_to_string(path).unwrap(), text);
+    }
+
+    #[test]
+    fn init_does_not_create_manifest_for_invalid_signature() {
+        let temp = tempfile::tempdir().unwrap();
+        let cli = Cli::try_parse_from([
+            "rattle-anything",
+            "init",
+            temp.path().to_str().unwrap(),
+            "--lang",
+            "cmd",
+            "--file",
+            "original/run",
+            "--fn",
+            "f",
+            "--sig",
+            "(x: i8) -> u8",
+        ])
+        .unwrap();
+        assert!(dispatch(&cli).is_err());
+        assert!(!temp.path().join(MANIFEST_FILE).exists());
+    }
+
+    #[test]
+    fn worker_file_fields_and_precedence() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let local_path = project.path().join(MANIFEST_FILE);
+        let user_path = home.path().join(USER_CONFIG);
+        fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        fs::write(
+            &user_path,
+            "[worker]\nkind = 'local'\n[workers.fast]\nkind = 'local'\ntimeout_s = 19\n",
+        )
+        .unwrap();
+        let select = |cli, env| resolve_worker(project.path(), Some(home.path()), cli, env);
+        assert_eq!(
+            select(None, None).unwrap(),
+            WorkerConfig::new(WorkerKind::Local)
+        );
+        fs::write(
+            &local_path,
+            concat!(
+                "[worker]\n",
+                "kind = 'ssh'\n",
+                "host = 'build@example.test'\n",
+                "rattle_root = '/opt/rattle/rattle'\n",
+                "workdir = '/srv/builds'\n",
+                "rattle_rev = '3237c1496bb7566637d2bacf51c67d8c984d4e56'\n",
+                "timeout_s = 75\n",
+                "checked = 'take'\n",
+                "[workers.fast]\n",
+                "kind = 'fake'\n",
+            ),
+        )
+        .unwrap();
+        let worker = select(None, None).unwrap();
+        assert_eq!(
+            worker,
+            WorkerConfig {
+                kind: WorkerKind::Ssh,
+                host: Some("build@example.test".into()),
+                rattle_root: Some("/opt/rattle/rattle".into()),
+                workdir: Some("/srv/builds".into()),
+                rattle_rev: Some("3237c1496bb7566637d2bacf51c67d8c984d4e56".into()),
+                timeout_s: 75,
+                checked: Checked::Take,
+            }
+        );
+        assert_eq!(
+            toml::from_str::<WorkerConfig>(&toml::to_string(&worker).unwrap()).unwrap(),
+            worker
+        );
+        assert_eq!(
+            select(Some("fast"), None).unwrap(),
+            WorkerConfig::new(WorkerKind::Fake)
+        );
+        assert_eq!(select(Some("fast"), Some("ssh")).unwrap(), worker);
+        assert_eq!(
+            select(Some("ssh"), Some("fake")).unwrap(),
+            WorkerConfig::new(WorkerKind::Fake)
+        );
+        assert!(select(Some("local"), Some("unknown")).is_err());
+        assert_eq!(
+            select(Some("local"), None).unwrap(),
+            WorkerConfig::new(WorkerKind::Local)
+        );
+
+        fs::write(local_path, "[worker]\nkind = 'ssh'\nchecked = 'invalid'\n").unwrap();
+        assert!(select(None, None).is_err());
+    }
+
+    #[test]
+    fn lock_round_trips_and_detects_each_stale_input() {
+        assert_eq!(
+            sha256(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let sig: Sig = "(x: u8) -> u8".parse().unwrap();
+        let changed_sig: Sig = "(x: u8) -> u16".parse().unwrap();
+        let seed = u64::MAX;
+        let lock = Lock::new(b"cases", b"source", &sig, b"driver", seed);
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join(LOCK_FILE),
+            serde_json::to_vec(&lock).unwrap(),
+        )
+        .unwrap();
+        let loaded = Lock::load(temp.path()).unwrap();
+        assert_eq!(loaded, lock);
+        assert!(loaded.stale_fields(&lock).is_empty());
+        for (changed, field) in [
+            (
+                Lock::new(b"cases\n", b"source", &sig, b"driver", seed),
+                "cases",
+            ),
+            (
+                Lock::new(b"cases", b"modified", &sig, b"driver", seed),
+                "original",
+            ),
+            (
+                Lock::new(b"cases", b"source", &changed_sig, b"driver", seed),
+                "signature",
+            ),
+            (
+                Lock::new(b"cases", b"source", &sig, b"modified", seed),
+                "driver",
+            ),
+            (Lock::new(b"cases", b"source", &sig, b"driver", 0), "seed"),
+        ] {
+            assert_eq!(loaded.stale_fields(&changed), [field]);
+        }
+        let mut edited = loaded.clone();
+        edited.seed = 0;
+        assert_eq!(edited.stale_fields(&lock), ["seed"]);
+    }
 }
