@@ -156,12 +156,6 @@ pub struct SelftestArgs {
     pub only: Option<String>,
 }
 
-/// Shared body of every stub command: report and exit 2.
-pub fn not_implemented(name: &str) -> Result<i32> {
-    eprintln!("rattle-anything {name}: not implemented");
-    Ok(EXIT_USAGE)
-}
-
 /// Run a parsed command line and return the exit code.
 pub fn dispatch(cli: &Cli) -> Result<i32> {
     let g = &cli.global;
@@ -303,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn every_stub_exits_two() {
+    fn commands_without_a_project_exit_two() {
         for args in [
             &["init", "d"][..],
             &["record"],
@@ -312,9 +306,7 @@ mod tests {
             &["infer"],
             &["accept", "--all"],
             &["prove"],
-            &["gate"],
             &["doctor"],
-            &["selftest"],
         ] {
             let cli = parse(args);
             assert_eq!(dispatch(&cli).unwrap(), EXIT_USAGE, "{args:?}");
