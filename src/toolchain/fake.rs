@@ -47,14 +47,15 @@ impl Toolchain for Fake {
         let port = strip(&read(PORT)?).context("fake toolchain cannot strip the port")?;
         let guard = strip(&read(GUARD)?).context("fake toolchain cannot strip the guard")?;
         let harness = strip(&read(HARNESS)?).context("fake toolchain cannot strip the harness")?;
+        // Separate module files keep each file's leading `//!` docs and inner attributes valid.
         let stage = TempDir::new_in(None)?;
-        let source = stage.path.join("replay.rs");
+        let source = stage.path.join("main.rs");
+        fs::write(stage.path.join("port.rs"), port)?;
         fs::write(
-            &source,
-            format!(
-                "mod port {{\n{port}\n}}\nmod guard {{\nuse super::port;\n{guard}\n}}\n{harness}\n"
-            ),
+            stage.path.join("guard.rs"),
+            format!("{guard}\nuse super::port;\n"),
         )?;
+        fs::write(&source, format!("{harness}\nmod guard;\nmod port;\n"))?;
         Ok(Box::new(FakeStage {
             stage,
             source,
@@ -328,7 +329,8 @@ fn literal(rest: &str) -> Result<Option<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Outcome, Value};
+    use crate::model::{Clause, ClauseKind, ContractSet, Outcome, Value, wire_args};
+    use crate::scaffold;
 
     #[test]
     fn strips_attributes_and_nested_clauses_without_rewriting_literals() {
@@ -424,6 +426,78 @@ pub fn f(x: u8) -> u8
         let trial = staged.build(BuildMode::Trial { only: "f".into() }).unwrap();
         assert!(trial.success && !trial.real_proved);
         assert!(staged.run_cases(&cases, ScalarType::U8).is_err());
+    }
+
+    fn scaffolded(func: &str, sig: &str, requires: Option<&str>, port: &str) -> tempfile::TempDir {
+        let mut contracts = ContractSet::default();
+        if let Some(text) = requires {
+            let mut clause = Clause::candidate("pre", ClauseKind::Requires, text, 1);
+            clause.accept();
+            contracts.clauses.push(clause);
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let files = scaffold::render(func, &sig.parse().unwrap(), &contracts).unwrap();
+        for (path, content) in files {
+            let path = workspace.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        fs::write(workspace.path().join(PORT), port).unwrap();
+        workspace
+    }
+
+    fn replay_scaffolded(
+        workspace: &tempfile::TempDir,
+        cases: &[&[Value]],
+        result: ScalarType,
+    ) -> Vec<Outcome> {
+        let mut staged = Fake::new(&WorkerConfig::new(WorkerKind::Fake))
+            .unwrap()
+            .stage(workspace.path())
+            .unwrap();
+        let report = staged.build(BuildMode::Unproved).unwrap();
+        assert!(report.success, "{}", report.log);
+        let lines: Vec<_> = cases.iter().map(|args| wire_args(args)).collect();
+        staged.run_cases(&lines, result).unwrap()
+    }
+
+    #[test]
+    fn replays_scaffolded_workspaces() {
+        let max = scaffolded(
+            "max",
+            "(x: u8, y: u8) -> u8",
+            None,
+            "//! The port.\n\npub fn max(x: u8, y: u8) -> u8\n    ensures { result ≡ max x y }\n{\n    if x < y { y } else { x }\n}\n",
+        );
+        let cases: Vec<[Value; 2]> = (0..=255u64)
+            .map(|x| [Value::UInt(x), Value::UInt(255 - x)])
+            .collect();
+        let cases: Vec<&[Value]> = cases.iter().map(|case| case.as_slice()).collect();
+        let outcomes = replay_scaffolded(&max, &cases, ScalarType::U8);
+        for (case, outcome) in cases.iter().zip(outcomes) {
+            let [Value::UInt(x), Value::UInt(y)] = case else {
+                unreachable!()
+            };
+            assert_eq!(outcome, Outcome::Ok(Value::UInt(*x.max(y))));
+        }
+
+        let div = scaffolded(
+            "div",
+            "(x: u8, y: u8) -> u8",
+            Some("y ≢ 0"),
+            "//! The port.\n\npub fn div(x: u8, y: u8) -> u8\n    requires { y ≢ 0 }\n{\n    x / y\n}\n",
+        );
+        assert_eq!(
+            replay_scaffolded(
+                &div,
+                &[
+                    &[Value::UInt(7), Value::UInt(2)],
+                    &[Value::UInt(7), Value::UInt(0)]
+                ],
+                ScalarType::U8,
+            ),
+            [Outcome::Ok(Value::UInt(3)), Outcome::Skip]
+        );
     }
 
     #[test]
