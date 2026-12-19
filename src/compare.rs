@@ -105,8 +105,11 @@ fn compare(global: &Global, args: &CompareArgs, output: &mut impl Write) -> Resu
 
     let worker = manifest::load_worker(dir, global.worker.as_deref())?;
     let toolchain = toolchain::for_worker(&worker.config)?;
-    let mut staged = toolchain
-        .stage(&dir.join(WORKSPACE_DIR))
+    // The toolchain refuses `..` in workspace paths, so a relative `-C ../proj` is resolved first.
+    let mut staged = dir
+        .canonicalize()
+        .map_err(anyhow::Error::from)
+        .and_then(|dir| toolchain.stage(&dir.join(WORKSPACE_DIR)))
         .context("staging the workspace")?;
     let mode = if args.proved {
         BuildMode::Proved
@@ -370,6 +373,17 @@ mod tests {
                 "honesty": [SIMULATED, NOT_PROVED],
             })
         );
+    }
+
+    #[test]
+    fn project_path_with_parent_components_matches() {
+        let temp = prepare("max");
+        let indirect = temp
+            .path()
+            .join("..")
+            .join(temp.path().file_name().unwrap());
+        let (code, output) = invoke(&indirect, &["--worker", "fake", "--case", "1"]);
+        assert_eq!(code, EXIT_PASS, "{output}");
     }
 
     #[test]

@@ -340,7 +340,12 @@ fn check_held_out(
             Ok(Check::fail(NAME, format!("{stage}: {error:#}")))
         }
     };
-    let mut staged = match toolchain.stage(&dir.join(WORKSPACE_DIR)) {
+    // The toolchain refuses `..` in workspace paths, so a relative `-C ../proj` is resolved first.
+    let staged = dir
+        .canonicalize()
+        .map_err(anyhow::Error::from)
+        .and_then(|dir| toolchain.stage(&dir.join(WORKSPACE_DIR)));
+    let mut staged = match staged {
         Ok(staged) => staged,
         Err(error) => return Ok((fail("staging the workspace", error)?, build)),
     };
@@ -736,6 +741,15 @@ mod tests {
                 .iter()
                 .all(|clause| clause.status() != ClauseStatus::Proved)
         );
+    }
+
+    #[test]
+    fn project_path_with_parent_components_passes() {
+        let project = accepted();
+        let path = project.path();
+        let indirect = path.join("..").join(path.file_name().unwrap());
+        let report = gate(&indirect, &args(true, Some(64)));
+        assert!(report.failed().is_empty(), "{}", text(&report));
     }
 
     #[test]

@@ -190,7 +190,8 @@ pub fn prove_with_toolchain(
         }
     }
 
-    let workspace = dir.join(WORKSPACE_DIR);
+    // The toolchain refuses `..` in workspace paths, so a relative `-C ../proj` is resolved first.
+    let workspace = dir.canonicalize()?.join(WORKSPACE_DIR);
     let mut staged = toolchain.stage(&workspace)?;
     let build_report = staged.build(mode.clone())?;
 
