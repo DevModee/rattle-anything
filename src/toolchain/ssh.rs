@@ -10,9 +10,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    BAZEL_UNAVAILABLE, BuildMode, BuildReport, DEV_STATE, DISK_CACHE, HARNESS_MISSING, PortOutcome,
-    Runtime, Staged, TempDir, Toolchain, WORKER_NOTE, WorkerUnavailable, capture, case_timeout,
-    nonce, project_slug, replay, snapshot, worker_failure, worker_script_failure,
+    BAZEL_STARTUP, BAZEL_UNAVAILABLE, BuildMode, BuildReport, COMPILER_CHANGED, DEV_STATE,
+    DISK_CACHE, HARNESS_MISSING, PortOutcome, Runtime, Staged, TempDir, Toolchain, WORKER_NOTE,
+    WorkerUnavailable, capture, case_timeout, nonce, project_slug, replay, snapshot,
+    worker_failure, worker_script_failure,
 };
 use crate::manifest::{WorkerConfig, WorkerKind, sha256};
 use crate::model::ScalarType;
@@ -88,6 +89,7 @@ impl Ssh {
         Ok(SshPlan {
             remote_dir,
             workdir,
+            rattle_root: rattle_root.to_owned(),
             name,
             slug,
             checked: self.config.checked,
@@ -131,6 +133,7 @@ pub struct SshPlan {
     /// The requested per-stage directory beneath the worker's workdir.
     pub remote_dir: PathBuf,
     workdir: PathBuf,
+    rattle_root: PathBuf,
     name: String,
     slug: String,
     checked: crate::manifest::Checked,
@@ -157,6 +160,15 @@ tar --extract --file "$archive" --directory "$dir/source" --no-same-owner --no-s
 rm -- "$archive"
 chmod -R a-w "$dir/source"
 trap - EXIT"#;
+
+// Bazel copies `build/rattle` into its outputs before the rules run it; a copy may be left
+// there, or the build may have reused cached results made from a file with the same sha256.
+// An unmatched pattern stays literal and is skipped.
+const CHECK_COMPILER: &str = r#"for file in "$rattle_root/build/rattle" "$dir"/build/bazel-output/execroot/_main/bazel-out/*/bin/external/rattle[+~]/rattle; do
+    case $file in *'*'*) continue ;; esac
+    found=$(sha256sum < "$file" | cut -d ' ' -f 1) || found=
+    test "$found" = "$compiler" || { echo "@NOTE@ $file has sha256 ${found:-unreadable}, not the $compiler the checks found before the build" >&2; exit @CODE@; }
+done"#;
 
 // Removes the read-only stage directory unless it was replaced by a link elsewhere.
 const REMOVE_STAGE: &str = r#"test "$(realpath -- "$dir")" = "$dir" || exit 0
@@ -199,8 +211,10 @@ impl SshPlan {
         )
     }
 
-    /// Returns argv including the SSH binary and the exact Bazel command.
-    pub fn build_argv(&self, mode: &BuildMode) -> Result<Vec<OsString>> {
+    /// Returns argv including the SSH binary and the exact Bazel command. With `compiler`, the
+    /// sha256 the doctor checks found, a build that succeeds also checks that `build/rattle`, and
+    /// each copy of it the build left, still has that sha256.
+    pub fn build_argv(&self, mode: &BuildMode, compiler: Option<&str>) -> Result<Vec<OsString>> {
         let (verb, args) = mode.bazel_args(self.checked)?;
         let args = args
             .iter()
@@ -214,6 +228,16 @@ impl SshPlan {
                 binary.display()
             )
         });
+        let compiler = compiler.map_or_else(String::new, |compiler| {
+            format!(
+                "\ncompiler={}\nrattle_root={}\n{}",
+                shell_quote(compiler),
+                shell_quote(&self.rattle_root.to_string_lossy()),
+                CHECK_COMPILER
+                    .replace("@NOTE@", WORKER_NOTE)
+                    .replace("@CODE@", &COMPILER_CHANGED.to_string())
+            )
+        });
         // A trial keeps AnTT's cache in the project's own state folder, as locally.
         let state = match mode {
             BuildMode::Trial { .. } => format!(
@@ -223,7 +247,8 @@ impl SshPlan {
             _ => String::new(),
         };
         Ok(self.argv(&format!(
-            "{state}cd -- \"$dir/source\"\ncommand -v bazel >/dev/null 2>&1 || {{ echo 'bazel is missing' >&2; exit {BAZEL_UNAVAILABLE}; }}\nbazel --batch --output_base=\"$dir/build/bazel-output\" {verb} --disk_cache=\"${{base%/}}/{DISK_CACHE}\" --symlink_prefix=\"$dir/build/bazel-\" {args} || exit \"$?\"{binary}"
+            "{state}cd -- \"$dir/source\"\ncommand -v bazel >/dev/null 2>&1 || {{ echo 'bazel is missing' >&2; exit {BAZEL_UNAVAILABLE}; }}\nunset BAZELRC\nbazel --batch {startup} --output_base=\"$dir/build/bazel-output\" {verb} --disk_cache=\"${{base%/}}/{DISK_CACHE}\" --symlink_prefix=\"$dir/build/bazel-\" {args} || exit \"$?\"{binary}{compiler}",
+            startup = BAZEL_STARTUP.join(" ")
         ), true))
     }
 
@@ -324,7 +349,9 @@ impl Staged for SshStage {
             BuildMode::Proved => Some(crate::doctor::preflight(&self.config)?),
             _ => None,
         };
-        let argv = self.plan.build_argv(&mode)?;
+        let argv = self
+            .plan
+            .build_argv(&mode, facts.as_ref().map(|facts| facts.compiler.as_str()))?;
         let output = self.plan.connection.capture_within(
             &argv,
             None,
@@ -466,6 +493,82 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_proved_build_reads_no_other_bazelrc_and_rechecks_the_compiler() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = workspace(temp.path());
+        let root = temp.path().canonicalize().unwrap().join("rattle-root");
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(root.join("build/rattle"), "compiler").unwrap();
+        let mut config = worker(temp.path());
+        config.rattle_root = Some(root.clone());
+        let args = temp.path().join("args");
+        // The stub records its arguments and BAZELRC, leaves the harness behind, and copies
+        // the compiler where Bazel's genrule puts it, or writes `$COPY` there instead.
+        let bazel = format!(
+            r#"printf '%s\n' "$*" "${{BAZELRC-unset}}" > '{}'
+for arg; do
+    case $arg in
+        --output_base=*) base=${{arg#*=}} ;;
+        --symlink_prefix=*) prefix=${{arg#*=}} ;;
+    esac
+done
+mkdir -p "${{prefix}}bin/harness" "$base/execroot/_main/bazel-out/k8-opt-exec/bin/external/rattle+"
+printf '#!/bin/sh\n' > "${{prefix}}bin/harness/harness"
+chmod 755 "${{prefix}}bin/harness/harness"
+if test -f '{copy}'; then cp '{copy}' "$base/execroot/_main/bazel-out/k8-opt-exec/bin/external/rattle+/rattle"
+else cp '{root}/build/rattle' "$base/execroot/_main/bazel-out/k8-opt-exec/bin/external/rattle+/rattle"; fi"#,
+            args.display(),
+            copy = temp.path().join("copy").display(),
+            root = root.display(),
+        );
+        let mut ssh = Ssh::new(&config).unwrap();
+        ssh.connection.binary = mock_ssh_with_bazel(temp.path(), &bazel).into();
+        let compiler = sha256(b"compiler");
+        let build = |expected: &str| {
+            let plan = ssh.plan(&workspace).unwrap();
+            let staged = plan
+                .connection
+                .capture(&plan.stage_argv(), Some(plan.archive.clone()))
+                .unwrap();
+            assert!(staged.status.success(), "{staged:?}");
+            let argv = plan.build_argv(&BuildMode::Proved, Some(expected)).unwrap();
+            let mut command = command(&argv);
+            command.env("BAZELRC", "/tmp/elsewhere.bazelrc");
+            let output = capture(&mut command, Duration::from_secs(30), None).unwrap();
+            drop(SshStage {
+                plan,
+                config: config.clone(),
+                mode: None,
+            });
+            output
+        };
+        let output = build(&compiler);
+        assert!(output.status.success(), "{output:?}");
+        let recorded = fs::read_to_string(&args).unwrap();
+        assert!(
+            recorded.starts_with("--batch --nohome_rc --nosystem_rc --output_base="),
+            "{recorded}"
+        );
+        assert!(recorded.ends_with("\nunset\n"), "{recorded}");
+
+        let other = sha256(b"other");
+        for (expected, copy) in [(other.as_str(), None), (&compiler, Some("other"))] {
+            if let Some(copy) = copy {
+                fs::write(temp.path().join("copy"), copy).unwrap();
+            }
+            let output = build(expected);
+            assert_eq!(output.status.code(), Some(COMPILER_CHANGED), "{output:?}");
+            let failure =
+                worker_script_failure(output.status, &String::from_utf8_lossy(&output.stderr))
+                    .unwrap();
+            assert!(
+                failure.0.contains("the checks found before the build"),
+                "{failure}"
+            );
+        }
+    }
+
     fn planned_script(argv: &[OsString]) -> String {
         let command = argv.last().unwrap().to_str().unwrap();
         let quoted_script = command.strip_prefix("bash -c ").unwrap();
@@ -499,7 +602,7 @@ mod tests {
                 .contains(&first.digest)
         );
         assert_eq!(first.digest, sha256(&first.archive));
-        let argv = first.build_argv(&BuildMode::Proved).unwrap();
+        let argv = first.build_argv(&BuildMode::Proved, None).unwrap();
         assert_eq!(argv[0], first.connection.binary);
         assert_eq!(
             argv[1..8],
@@ -524,11 +627,11 @@ mod tests {
             "{bazel}"
         );
         assert!(
-            planned_script(&first.build_argv(&BuildMode::Unproved).unwrap())
+            planned_script(&first.build_argv(&BuildMode::Unproved, None).unwrap())
                 .contains("//harness:harness.fast")
         );
         let trial = BuildMode::Trial { only: "max".into() };
-        let script = planned_script(&first.build_argv(&trial).unwrap());
+        let script = planned_script(&first.build_argv(&trial, None).unwrap());
         assert!(
             script.contains("'//port:port.dev' '--' '--only' 'max'"),
             "{script}"
@@ -543,27 +646,30 @@ mod tests {
         assert!(first.replay_argv(&trial).is_none());
         assert!(
             first
-                .build_argv(&BuildMode::Trial {
-                    only: "bad;value".into()
-                })
+                .build_argv(
+                    &BuildMode::Trial {
+                        only: "bad;value".into()
+                    },
+                    None
+                )
                 .is_err()
         );
         let submodule = BuildMode::Trial {
             only: "util-max".into(),
         };
         assert!(
-            planned_script(&first.build_argv(&submodule).unwrap())
+            planned_script(&first.build_argv(&submodule, None).unwrap())
                 .contains("'--' '--only' 'util-max'")
         );
         assert!(
             first
-                .build_argv(&BuildMode::Trial { only: "-x".into() })
+                .build_argv(&BuildMode::Trial { only: "-x".into() }, None)
                 .is_err()
         );
 
         config.checked = Checked::Take;
         let take = plan(&config, &workspace).unwrap();
-        let argv = take.build_argv(&BuildMode::Proved).unwrap();
+        let argv = take.build_argv(&BuildMode::Proved, None).unwrap();
         assert!(planned_script(&argv).contains("'--define' 'checked=take'"));
     }
 

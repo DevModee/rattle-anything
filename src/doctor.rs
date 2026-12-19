@@ -68,10 +68,11 @@ else
     printf 'bazel\t\n'
 fi
 # A user.bazelrc may swap the compiler through Rattle's `//bazel:` flags or replace Rattle
-# itself; staged builds import it, so such a line is refused.
+# itself; staged builds import it, so such a line is refused, as is an import of a file this
+# check does not read.
 options=clean
 if test -n "$rattle_root" && test -f "$rattle_root/user.bazelrc"; then
-    line=$(grep -nE '//bazel:|override_module|override_repository|registry' "$rattle_root/user.bazelrc" | head -n 1)
+    line=$(grep -nE '//bazel:|override_module|override_repository|inject_repository|registry|^[[:space:]]*(try-)?import([[:space:]]|$)' "$rattle_root/user.bazelrc" | head -n 1)
     test -z "$line" || options=$line
 fi
 printf 'options\t%s\n' "$options"
@@ -493,7 +494,7 @@ fn options_check(options: &str) -> Check {
             "user.bazelrc",
             false,
             format!(
-                "line {line} may replace Rattle's compiler or module; a proved build refuses it"
+                "line {line} may replace Rattle's compiler or module, or imports a file that could; a proved build refuses it"
             ),
         ),
     }
@@ -813,6 +814,38 @@ timeout_s = 1
                     "{report}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn user_bazelrc_may_not_import_other_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut config = WorkerConfig::new(WorkerKind::Local);
+        config.rattle_root = Some(root.clone());
+        let options = |contents: &str| {
+            fs::write(root.join("user.bazelrc"), contents).unwrap();
+            let probe = capture(
+                Command::new("bash").args(["-c", &probe_script(&config)]),
+                Duration::from_secs(20),
+                None,
+            );
+            worker_checks(probe, &config, "local worker")
+                .into_iter()
+                .find(|check| check.name == "user.bazelrc")
+                .unwrap()
+        };
+        assert!(options("build --jobs=4\n# import nothing\n").ok);
+        for line in [
+            "try-import /home/rattle/more.bazelrc",
+            "  import %workspace%/more.bazelrc",
+            "import",
+            "build --inject_repository=rattle=/tmp/other",
+            "build --@rattle//bazel:rattle=//:other",
+        ] {
+            let check = options(&format!("build --jobs=4\n{line}\n"));
+            assert!(!check.ok, "{line}");
+            assert!(check.detail.contains("line 2:"), "{}", check.detail);
         }
     }
 

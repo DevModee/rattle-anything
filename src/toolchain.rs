@@ -198,6 +198,12 @@ impl BuildReport {
 
 /// Exit code of the SSH build script when Bazel exited 0 but left no harness binary behind.
 const HARNESS_MISSING: i32 = 123;
+/// Exit code of the SSH build script when the compiler differs from the one the checks found.
+const COMPILER_CHANGED: i32 = 122;
+/// Bazel startup options of every build. Only the workspace's own `.bazelrc` is read, and it
+/// imports the checked `user.bazelrc`; `~/.bazelrc`, `/etc/bazel.bazelrc` and `BAZELRC` (which
+/// the backends unset) could otherwise select another compiler or Rattle.
+const BAZEL_STARTUP: [&str; 2] = ["--nohome_rc", "--nosystem_rc"];
 /// Starts the line in which a worker script explains an exit code of its own.
 const WORKER_NOTE: &str = "rattle-anything worker:";
 
@@ -214,10 +220,46 @@ fn require_harness(success: bool, binary: Option<&Path>) -> Result<(), WorkerUna
     }
 }
 
+// After a proved build, `build/rattle` and each copy of it the build left in `output_base` must
+// still have the sha256 the doctor checks found before it, as the SSH build script checks.
+fn check_compiler(
+    rattle_root: &Path,
+    output_base: &Path,
+    expected: &str,
+) -> Result<(), WorkerUnavailable> {
+    let mut files = vec![rattle_root.join("build/rattle")];
+    let outputs = output_base.join("execroot/_main/bazel-out");
+    for config in fs::read_dir(&outputs).into_iter().flatten().flatten() {
+        for repository in ["rattle+", "rattle~"] {
+            let copy = config
+                .path()
+                .join("bin/external")
+                .join(repository)
+                .join("rattle");
+            if copy.is_file() {
+                files.push(copy);
+            }
+        }
+    }
+    for file in files {
+        let found = fs::read(&file).map_or_else(
+            |_| "unreadable".to_owned(),
+            |bytes| crate::manifest::sha256(&bytes),
+        );
+        if !found.eq_ignore_ascii_case(expected) {
+            return Err(WorkerUnavailable(format!(
+                "{} has sha256 {found}, not the {expected} the checks found before the build; nothing about the port was decided",
+                file.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 // A worker script's own failure, told by its exit code and the line it printed to explain it.
 fn worker_script_failure(status: ExitStatus, log: &str) -> Option<WorkerUnavailable> {
     let code = status.code()?;
-    if code != HARNESS_MISSING {
+    if code != HARNESS_MISSING && code != COMPILER_CHANGED {
         return None;
     }
     let note = log
@@ -430,7 +472,9 @@ impl Staged for LocalStage {
         let (verb, args) = mode.bazel_args(checked)?;
         let mut command = Command::new("bazel");
         command
+            .env_remove("BAZELRC")
             .arg("--batch")
+            .args(BAZEL_STARTUP)
             .arg(format!(
                 "--output_base={}/bazel-output",
                 self.output.display()
@@ -450,6 +494,14 @@ impl Staged for LocalStage {
         }
         let binary = mode.binary(&self.output);
         require_harness(report.success, binary.as_deref())?;
+        if let (true, Some(compiler)) = (report.success, &report.compiler) {
+            let root = self
+                .config
+                .rattle_root
+                .as_deref()
+                .context("local worker needs rattle_root")?;
+            check_compiler(root, &self.output.join("bazel-output"), compiler)?;
+        }
         if report.success {
             self.binary = binary;
         }
@@ -1340,6 +1392,31 @@ done"#;
         // Without the note, or with another code, the exit is Bazel's or the port's own.
         assert!(worker_script_failure(exit(HARNESS_MISSING), "INFO: done\n").is_none());
         assert!(worker_script_failure(exit(1), note).is_none());
+    }
+
+    #[test]
+    fn the_compiler_and_its_copies_must_keep_their_sha256() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("rattle");
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(root.join("build/rattle"), "compiler").unwrap();
+        let base = temp.path().join("bazel-output");
+        let expected = crate::manifest::sha256(b"compiler");
+        assert!(check_compiler(&root, &base, &expected).is_ok());
+        assert!(check_compiler(&root, &base, &expected.to_ascii_uppercase()).is_ok());
+        let copy = base.join("execroot/_main/bazel-out/k8-opt-exec/bin/external/rattle+");
+        fs::create_dir_all(&copy).unwrap();
+        fs::write(copy.join("rattle"), "compiler").unwrap();
+        assert!(check_compiler(&root, &base, &expected).is_ok());
+        fs::write(copy.join("rattle"), "another compiler").unwrap();
+        let error = check_compiler(&root, &base, &expected).unwrap_err();
+        assert!(error.0.contains("rattle+/rattle has sha256"), "{error}");
+        fs::write(copy.join("rattle"), "compiler").unwrap();
+        fs::write(root.join("build/rattle"), "changed").unwrap();
+        assert!(check_compiler(&root, &base, &expected).is_err());
+        fs::remove_file(root.join("build/rattle")).unwrap();
+        let error = check_compiler(&root, &base, &expected).unwrap_err();
+        assert!(error.0.contains("unreadable"), "{error}");
     }
 
     #[cfg(unix)]
