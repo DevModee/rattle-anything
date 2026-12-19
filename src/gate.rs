@@ -695,9 +695,22 @@ fn check_verdict(
             let revision = report
                 .and_then(|report| report.revision.as_deref())
                 .unwrap_or("unknown");
+            let compiler = report
+                .and_then(|report| report.compiler.as_deref())
+                .unwrap_or("unknown");
+            let prechecked = report
+                .and_then(|report| report.prechecked.as_deref())
+                .and_then(|prechecked| prechecked.split_once(' '))
+                .map(|(count, digest)| {
+                    format!("; trusted {count} prechecked proof archives, sha256 {digest}")
+                })
+                .unwrap_or_default();
             Check::pass(
                 NAME,
-                format!("proved build {id} is the binary that was replayed; Rattle {revision}"),
+                format!(
+                    "proved build {id} is the binary that was replayed; Rattle {revision}, \
+                     compiler sha256 {compiler}{prechecked}"
+                ),
             )
         }
     }
@@ -1000,6 +1013,8 @@ mod tests {
                 build_id: "stage-1".into(),
                 checked: Some(Checked::Off),
                 revision: real_proved.then(|| "ab".repeat(20)),
+                compiler: real_proved.then(|| "cd".repeat(32)),
+                prechecked: None,
             })
         }
 
@@ -1049,8 +1064,10 @@ mod tests {
         assert!(contracts.contains("; pinning (accepted) "), "{contracts}");
         assert!(contracts.contains("\nensures { "), "{contracts}");
         let revision = "ab".repeat(20);
+        let verdict = &check(&report, "verdict").detail;
+        assert!(verdict.contains(&revision), "{output}");
         assert!(
-            check(&report, "verdict").detail.contains(&revision),
+            verdict.contains(&format!("compiler sha256 {}", "cd".repeat(32))),
             "{output}"
         );
         let mut named = report.clone();

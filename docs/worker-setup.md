@@ -8,7 +8,7 @@ Proofs need a real Rattle build. Without one, only the fake toolchain is availab
 - About 10 GB of free disk under `workdir`, network access, `gcc`, `git`, `flock`, `nproc`, `sha256sum`, `tar` and `realpath`, and [Bazelisk](https://github.com/bazelbuild/bazelisk) installed as `bazel`, so the Bazel 9.3.1 that Rattle's `.bazelversion` names is the one that runs.
 - Rattle's build assumes 12 cores; fewer work, only more slowly.
 - 16 GiB RAM to run builds; 32 GiB and roughly 4-6 hours to bootstrap Rattle. See [Rattle's README](https://github.com/anthropics/rattle/blob/main/rattle/README.md) for the authoritative requirements.
-- A checkout of Rattle on the worker. `rattle_root` is the folder containing Rattle's `MODULE.bazel`: in Rattle's repository that is its `rattle` folder (for example `/home/rattle/rattle/rattle`), which reads `antt` and `x86-model` beside it. `rattle_root` must be the top level of a Git checkout or that `rattle` folder. A proved build needs the whole checkout clean: `git status --porcelain --untracked-files=all`, run at its top level, must print nothing, so the pinned revision names every checked-in build input. Ignored files, such as the bootstrapped `build/rattle` and `user.bazelrc`, are not covered by the revision.
+- A checkout of Rattle on the worker. `rattle_root` is the folder containing Rattle's `MODULE.bazel`: in Rattle's repository that is its `rattle` folder (for example `/home/rattle/rattle/rattle`), which reads `antt` and `x86-model` beside it. `rattle_root` must be the top level of a Git checkout or that `rattle` folder. A proved build needs the whole checkout clean: `git status --porcelain --untracked-files=all`, run at its top level, must print nothing, so the pinned revision names every checked-in build input. Ignored files, such as the bootstrapped `build/rattle` and `user.bazelrc`, are not covered by the revision: a proved build records the compiler's sha256 (pin it with `rattle_sha256`), and refuses a `user.bazelrc` with a line naming `//bazel:` (Rattle's flags, which can swap the compiler), `override_module`, `override_repository` or `registry`. With `checked = "take"`, it also records one sha256 over `build/checked/*.tar`.
 
 ## Safety
 
@@ -27,6 +27,7 @@ host = "builder"
 rattle_root = "/home/build/rattle/rattle"
 workdir = "/home/build/work"
 rattle_rev = "<full 40- or 64-digit commit hash>"
+# rattle_sha256 = "<sha256 of build/rattle, as doctor prints it>"
 timeout_s = 300
 checked = "off"
 ```
@@ -38,6 +39,7 @@ checked = "off"
 | `rattle_root` | folder holding Rattle's `MODULE.bazel` |
 | `workdir` | directory for staged builds |
 | `rattle_rev` | full 40- or 64-digit commit hash of the Rattle checkout, compared ignoring case; required for a proved build, which runs the `doctor` checks first and refuses on any failure, a different revision or a dirty checkout. Missing or abbreviated, `gate`, `prove`, `compare --proved` and `doctor` exit 2 before anything is staged |
+| `rattle_sha256` | optional sha256 of the bootstrapped `build/rattle`. The revision does not cover that file, since Git ignores it; `doctor` prints its digest and a proved build records it in `contracts.toml` and the gate's verdict line. Set, a different compiler fails the checks |
 | `timeout_s` | invocation timeout in seconds, default 300, at most 86400; a replayed case gets at most 10 s |
 | `checked` | `off` (default) or `take`; `take` trusts prechecked proofs and the verdict says so |
 

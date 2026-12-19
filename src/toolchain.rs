@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::doctor::WorkerFacts;
 use crate::manifest::{Checked, Manifest, WorkerConfig, WorkerKind};
 use crate::model::{CONTRACTS_FILE, ContractSet, Outcome, ScalarType};
 use crate::scaffold;
@@ -53,6 +54,10 @@ pub struct BuildReport {
     pub checked: Option<Checked>,
     /// Rattle revision verified by the doctor checks before a proved build.
     pub revision: Option<String>,
+    /// sha256 of the worker's `build/rattle`, read by the doctor checks before a proved build.
+    pub compiler: Option<String>,
+    /// Count and sha256 of the prechecked proofs a `checked = "take"` proved build trusted.
+    pub prechecked: Option<String>,
 }
 
 /// A configured backend used by compare, prove and gate.
@@ -151,7 +156,7 @@ impl BuildReport {
         mode: &BuildMode,
         id: &str,
         checked: Option<Checked>,
-        revision: Option<String>,
+        facts: Option<WorkerFacts>,
     ) -> Self {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -161,6 +166,10 @@ impl BuildReport {
             format!("{stdout}{stderr}")
         };
         let success = output.status.success();
+        let (revision, compiler, prechecked) = match facts {
+            Some(facts) => (Some(facts.revision), Some(facts.compiler), facts.prechecked),
+            None => (None, None, None),
+        };
         Self {
             success,
             open_goals: if checked.is_some() {
@@ -176,6 +185,8 @@ impl BuildReport {
             build_id: id.to_owned(),
             checked,
             revision,
+            compiler,
+            prechecked,
         }
     }
 
@@ -339,7 +350,7 @@ struct LocalStage {
 impl Staged for LocalStage {
     fn build(&mut self, mode: BuildMode) -> Result<BuildReport> {
         self.binary = None;
-        let revision = match mode {
+        let facts = match mode {
             BuildMode::Proved => Some(crate::doctor::preflight(&self.config)?),
             _ => None,
         };
@@ -358,7 +369,7 @@ impl Staged for LocalStage {
             .args(args)
             .current_dir(self.stage.path.join("source"));
         let output = capture(&mut command, self.timeout, None)?;
-        let mut report = BuildReport::new(&output, &mode, &self.stage.id, Some(checked), revision);
+        let mut report = BuildReport::new(&output, &mode, &self.stage.id, Some(checked), facts);
         if let Some(failure) = worker_failure(&mode, output.status, &report.log) {
             return Err(failure.into());
         }
@@ -923,6 +934,14 @@ mod tests {
     use super::*;
     use crate::model::{Value, wire_args};
 
+    fn facts() -> WorkerFacts {
+        WorkerFacts {
+            revision: "0".repeat(40),
+            compiler: "1".repeat(64),
+            prechecked: None,
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn boolean_protocol_matches_the_model_wire_format() {
@@ -1159,7 +1178,7 @@ done"#;
             &BuildMode::Proved,
             "build",
             Some(Checked::Off),
-            Some("0".repeat(40)),
+            Some(facts()),
         );
         assert_eq!(
             report.open_goals,
@@ -1192,18 +1211,19 @@ done"#;
             stdout: Vec::new(),
             stderr: Vec::new(),
         };
-        let report = |revision: Option<String>| {
+        let report = |facts: Option<WorkerFacts>| {
             BuildReport::new(
                 &output,
                 &BuildMode::Proved,
                 "build",
                 Some(Checked::Off),
-                revision,
+                facts,
             )
         };
         assert!(!report(None).real_proved);
-        let mut built = report(Some("0".repeat(40)));
+        let mut built = report(Some(facts()));
         assert!(built.real_proved);
+        assert_eq!(built.compiler.as_deref(), Some("1".repeat(64).as_str()));
         built.require_binary(true);
         assert!(built.real_proved && built.success);
         built.require_binary(false);

@@ -40,6 +40,9 @@ pub struct ProveReport {
     /// Bazel checked-proof setting, when a real worker ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked: Option<Checked>,
+    /// sha256 of the worker's `build/rattle`, for a proved build that passed the doctor checks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compiler: Option<String>,
     /// Prefix filter when invoked with `--only` (trial mode).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub only: Option<String>,
@@ -77,6 +80,9 @@ impl ProveReport {
         writeln!(writer, "verification: {}", self.verification)?;
         if let Some(checked) = self.checked {
             writeln!(writer, "checked: {}", checked.as_str())?;
+        }
+        if let Some(compiler) = &self.compiler {
+            writeln!(writer, "compiler: build/rattle sha256 {compiler}")?;
         }
         if self.verification == Verification::Proved {
             writeln!(writer, "proved clauses: {}", self.proved_clauses)?;
@@ -250,7 +256,8 @@ pub fn prove_with_toolchain(
                      nothing was marked proved, rerun `rattle-anything prove`"
                 );
                 contract::verify_frozen(dir)?;
-                let proved_build = ProvedBuild::real_worker(&build_report.build_id, dir)?;
+                let proved_build = ProvedBuild::real_worker(&build_report.build_id, dir)?
+                    .with_compiler(build_report.compiler.clone());
                 for clause in &mut contracts.clauses {
                     if clause.status() != ClauseStatus::Candidate {
                         clause.mark_proved(&proved_build)?;
@@ -332,6 +339,7 @@ pub fn prove_with_toolchain(
         worker: worker_display.to_owned(),
         verification,
         checked: build_report.checked,
+        compiler: build_report.compiler.clone(),
         only: args.only.clone(),
         build_ok: build_report.success,
         proved_clauses,
@@ -782,6 +790,8 @@ mod tests {
                 build_id: self.response.build_id.clone(),
                 checked: self.response.checked,
                 revision: None,
+                compiler: None,
+                prechecked: None,
             })
         }
 

@@ -66,6 +66,14 @@ if command -v bazel >/dev/null 2>&1; then
 else
     printf 'bazel\t\n'
 fi
+# A user.bazelrc may swap the compiler through Rattle's `//bazel:` flags or replace Rattle
+# itself; staged builds import it, so such a line is refused.
+options=clean
+if test -n "$rattle_root" && test -f "$rattle_root/user.bazelrc"; then
+    line=$(grep -nE '//bazel:|override_module|override_repository|registry' "$rattle_root/user.bazelrc" | head -n 1)
+    test -z "$line" || options=$line
+fi
+printf 'options\t%s\n' "$options"
 compiler=
 if test -n "$rattle_root" && test -f "$rattle_root/build/rattle" && test -x "$rattle_root/build/rattle"; then
     compiler=$(digest < "$rattle_root/build/rattle") || compiler=
@@ -118,6 +126,9 @@ struct Check {
     name: &'static str,
     ok: bool,
     detail: String,
+    /// The value a proved build records, such as a digest.
+    #[serde(skip)]
+    fact: Option<String>,
 }
 
 impl Check {
@@ -126,8 +137,26 @@ impl Check {
             name,
             ok,
             detail: detail.into(),
+            fact: None,
         }
     }
+
+    fn with_fact(mut self, fact: &str) -> Self {
+        self.fact = (!fact.is_empty()).then(|| fact.to_owned());
+        self
+    }
+}
+
+/// What the doctor checks found on the worker just before a proved build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkerFacts {
+    /// The Rattle checkout's revision, equal to `rattle_rev`.
+    pub revision: String,
+    /// sha256 of `build/rattle`, the compiler the build ran.
+    pub compiler: String,
+    /// With `checked = "take"`: how many prechecked proof archives there were and one sha256
+    /// over their names and digests.
+    pub prechecked: Option<String>,
 }
 
 /// Prints the selected worker and checks that its toolchain is available.
@@ -196,13 +225,14 @@ pub fn run(global: &Global, _args: &DoctorArgs) -> Result<i32> {
     })
 }
 
-/// Runs the doctor's worker checks before a proved build and returns the Rattle revision.
+/// Runs the doctor's worker checks before a proved build and returns what they found.
 ///
 /// A proved build needs `rattle_rev` set to the full commit hash of the checkout, and every
 /// check (an x86-64-v3 Linux CPU, RAM, tools, disk, Bazel 9.3.1, revision, a clean checkout
-/// whose top level or `rattle` folder is `rattle_root`, and the bootstrapped compiler) to pass. Failed checks are reported
-/// as [`WorkerUnavailable`].
-pub(crate) fn preflight(config: &WorkerConfig) -> Result<String> {
+/// whose top level or `rattle` folder is `rattle_root`, the bootstrapped compiler, a
+/// `user.bazelrc` that overrides neither, and prechecked proofs under `checked = "take"`) to
+/// pass. Failed checks are reported as [`WorkerUnavailable`].
+pub(crate) fn preflight(config: &WorkerConfig) -> Result<WorkerFacts> {
     let pin = config.proof_pin()?;
     let timeout = Duration::from_secs(config.timeout_s);
     let probe = match config.kind {
@@ -227,18 +257,24 @@ pub(crate) fn preflight(config: &WorkerConfig) -> Result<String> {
         ))
         .into());
     }
-    let revision = checks
-        .iter()
-        .find(|check| check.name == "Rattle revision")
-        .map(|check| check.detail.clone())
-        .unwrap_or_default();
+    let fact = |name: &str| {
+        checks
+            .iter()
+            .find(|check| check.name == name)
+            .and_then(|check| check.fact.clone())
+    };
+    let revision = fact("Rattle revision").unwrap_or_default();
     if !revision.eq_ignore_ascii_case(pin) {
         return Err(WorkerUnavailable(format!(
             "refusing a proved build; Rattle checkout is at {revision}, rattle_rev is {pin}"
         ))
         .into());
     }
-    Ok(revision)
+    Ok(WorkerFacts {
+        revision,
+        compiler: fact("Rattle compiler").unwrap_or_default(),
+        prechecked: fact("prechecked proofs"),
+    })
 }
 
 fn tool(name: &'static str, command: &mut Command, timeout: Duration) -> Check {
@@ -400,39 +436,66 @@ fn worker_checks(
                 ),
             },
         ),
-        Check::new("Rattle revision", revision_ok, revision_detail),
+        Check::new("Rattle revision", revision_ok, revision_detail).with_fact(revision),
         checkout_check(field("checkout")),
-        compiler_check(field("compiler")),
+        compiler_check(field("compiler"), config.rattle_sha256.as_deref()),
+        options_check(field("options")),
     ];
     if config.checked == Checked::Take {
         let prechecked = field("prechecked");
-        checks.push(Check::new(
-            "prechecked proofs",
-            !prechecked.is_empty(),
-            match prechecked.split_once(' ') {
-                Some((count, digest)) => format!("{count} in build/checked, sha256 {digest}"),
-                None => "checked = \"take\" needs build/checked/*.tar from Rattle's release; \
+        checks.push(
+            Check::new(
+                "prechecked proofs",
+                !prechecked.is_empty(),
+                match prechecked.split_once(' ') {
+                    Some((count, digest)) => format!("{count} in build/checked, sha256 {digest}"),
+                    None => "checked = \"take\" needs build/checked/*.tar from Rattle's release; \
                          ./bootstrap.sh does not make them"
-                    .to_owned(),
-            },
-        ));
+                        .to_owned(),
+                },
+            )
+            .with_fact(prechecked),
+        );
     }
     checks
 }
 
 // `./bootstrap.sh` installs the compiler only at its end, and Rattle's Bazel rules read it.
-fn compiler_check(compiler: &str) -> Check {
-    let ok = compiler.len() == 64 && compiler.bytes().all(|byte| byte.is_ascii_hexdigit());
-    Check::new(
-        "Rattle compiler",
-        ok,
-        if ok {
-            format!("build/rattle sha256 {compiler}")
-        } else {
-            "build/rattle is missing; run Rattle's ./bootstrap.sh and wait for it to finish"
-                .to_owned()
-        },
-    )
+// The revision does not cover it, so its digest is recorded and may be pinned.
+fn compiler_check(compiler: &str, pin: Option<&str>) -> Check {
+    let present = compiler.len() == 64 && compiler.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let check = match pin {
+        _ if !present => Check::new(
+            "Rattle compiler",
+            false,
+            "build/rattle is missing; run Rattle's ./bootstrap.sh and wait for it to finish",
+        ),
+        Some(pin) if !pin.eq_ignore_ascii_case(compiler) => Check::new(
+            "Rattle compiler",
+            false,
+            format!("build/rattle sha256 {compiler}, rattle_sha256 is {pin}"),
+        ),
+        _ => Check::new(
+            "Rattle compiler",
+            true,
+            format!("build/rattle sha256 {compiler}"),
+        ),
+    };
+    check.with_fact(&compiler.to_ascii_lowercase())
+}
+
+fn options_check(options: &str) -> Check {
+    match options {
+        "clean" => Check::new("user.bazelrc", true, "no compiler or module override"),
+        "" => Check::new("user.bazelrc", false, "could not inspect user.bazelrc"),
+        line => Check::new(
+            "user.bazelrc",
+            false,
+            format!(
+                "line {line} may replace Rattle's compiler or module; a proved build refuses it"
+            ),
+        ),
+    }
 }
 
 // The revision names the checked-in build inputs only for a clean checkout: `rattle_root` is
@@ -632,11 +695,13 @@ case "$W06_SSH_SCENARIO" in
   revision) revision=badf00d1234567890abcdef1234567890abcdef1 ;;
   dirty) checkout='modified or untracked files:  M MODULE.bazel ' ;;
   compiler) compiler= ;;
+  pinned) compiler=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 ;;
+  options) options='3:build --@rattle//bazel:rattle=//:other' ;;
 esac
 printf 'cpu\t%s\nram\t%s\ncores\t%s\ntools\t%s\ndisk\t%s\nbazel\t%s\n' \
   "$cpu" "$ram" "$cores" "$tools" "$disk" "$bazel"
-printf 'revision\t%s\ncheckout\t%s\ncompiler\t%s\n' \
-  "$revision" "${checkout:-clean}" "$compiler"
+printf 'revision\t%s\ncheckout\t%s\ncompiler\t%s\noptions\t%s\n' \
+  "$revision" "${checkout:-clean}" "$compiler" "${options:-clean}"
 "#,
         )
         .unwrap();
@@ -650,6 +715,7 @@ host = "host"
 rattle_root = "/opt/rattle"
 workdir = "/srv/build"
 rattle_rev = "abcdef1234567890abcdef1234567890abcdef12"
+rattle_sha256 = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
 timeout_s = 1
 "#,
         )
@@ -682,6 +748,18 @@ timeout_s = 1
                 EXIT_WORKER,
                 "Rattle compiler",
                 "build/rattle is missing",
+            ),
+            (
+                "pinned",
+                EXIT_WORKER,
+                "Rattle compiler",
+                "rattle_sha256 is 0123456789ABCDEF",
+            ),
+            (
+                "options",
+                EXIT_WORKER,
+                "user.bazelrc",
+                "line 3:build --@rattle//bazel:rattle=//:other",
             ),
             (
                 "revision",

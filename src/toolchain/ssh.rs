@@ -318,7 +318,7 @@ struct SshStage {
 impl Staged for SshStage {
     fn build(&mut self, mode: BuildMode) -> Result<BuildReport> {
         self.mode = None;
-        let revision = match mode {
+        let facts = match mode {
             BuildMode::Proved => Some(crate::doctor::preflight(&self.config)?),
             _ => None,
         };
@@ -336,7 +336,7 @@ impl Staged for SshStage {
             &mode,
             &self.plan.name,
             Some(self.plan.checked),
-            revision,
+            facts,
         );
         if let Some(failure) = worker_failure(&mode, output.status, &report.log) {
             return Err(failure.into());

@@ -209,6 +209,10 @@ pub struct WorkerConfig {
     pub workdir: Option<PathBuf>,
     /// Expected revision of the Rattle checkout.
     pub rattle_rev: Option<String>,
+    /// Expected sha256 of the bootstrapped compiler, `build/rattle`, which the revision does
+    /// not cover. Unset, any compiler is accepted and its digest is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rattle_sha256: Option<String>,
     /// Invocation timeout in seconds. Defaults to 300.
     #[serde(default = "worker_timeout")]
     pub timeout_s: u64,
@@ -261,6 +265,7 @@ impl WorkerConfig {
             rattle_root: None,
             workdir: None,
             rattle_rev: None,
+            rattle_sha256: None,
             timeout_s: worker_timeout(),
             checked: Checked::default(),
         }
@@ -287,6 +292,12 @@ impl WorkerConfig {
             ensure!(
                 self.rattle_root.is_some(),
                 "a local worker needs rattle_root"
+            );
+        }
+        if let Some(digest) = &self.rattle_sha256 {
+            ensure!(
+                digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "worker rattle_sha256 must be 64 hexadecimal digits, got {digest:?}"
             );
         }
         ensure!(
@@ -794,6 +805,7 @@ mod tests {
                 "rattle_rev = '3237c1496bb7566637d2bacf51c67d8c984d4e56'\n",
                 "timeout_s = 75\n",
                 "checked = 'take'\n",
+                "rattle_sha256 = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\n",
                 "[workers.fast]\n",
                 "kind = 'fake'\n",
             ),
@@ -808,6 +820,9 @@ mod tests {
                 rattle_root: Some("/opt/rattle/rattle".into()),
                 workdir: Some("/srv/builds".into()),
                 rattle_rev: Some("3237c1496bb7566637d2bacf51c67d8c984d4e56".into()),
+                rattle_sha256: Some(
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()
+                ),
                 timeout_s: 75,
                 checked: Checked::Take,
             }
@@ -899,6 +914,11 @@ mod tests {
         assert!(local.validate().is_ok());
         local.workdir = Some("relative".into());
         assert!(local.validate().is_err());
+        local.workdir = None;
+        local.rattle_sha256 = Some("abc".into());
+        assert!(local.validate().is_err());
+        local.rattle_sha256 = Some("A".repeat(64));
+        assert!(local.validate().is_ok());
     }
 
     #[test]

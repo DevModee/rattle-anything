@@ -686,6 +686,8 @@ mod tests {
             build_id: String::new(),
             checked: Some(Checked::Off),
             revision: None,
+            compiler: None,
+            prechecked: None,
         };
         let local = |mode, build: &BuildReport, accepted| {
             verification(WorkerKind::Local, mode, Some(build), accepted)

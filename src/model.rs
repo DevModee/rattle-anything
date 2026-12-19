@@ -452,6 +452,7 @@ pub enum ClauseStatus {
 pub struct ProvedBuild {
     build: String,
     workspace: String,
+    compiler: Option<String>,
 }
 
 impl ProvedBuild {
@@ -465,7 +466,14 @@ impl ProvedBuild {
         Ok(Self {
             build,
             workspace: port_fingerprint(dir)?,
+            compiler: None,
         })
+    }
+
+    /// Records the sha256 of the worker's `build/rattle` that ran the build.
+    pub fn with_compiler(mut self, compiler: Option<String>) -> Self {
+        self.compiler = compiler;
+        self
     }
 }
 
@@ -494,6 +502,9 @@ struct Proof {
     /// [`port_fingerprint`] when the clause was proved; missing in files from older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<String>,
+    /// sha256 of the worker's `build/rattle`, which the Rattle revision does not name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compiler: Option<String>,
 }
 
 /// A named requires or ensures clause and its recording evidence.
@@ -616,6 +627,7 @@ impl Clause {
             digest: clause_digest(self.kind, &self.text),
             build: build.build.clone(),
             workspace: Some(build.workspace.clone()),
+            compiler: build.compiler.clone(),
         });
         Ok(())
     }
@@ -1075,6 +1087,22 @@ mod tests {
         assert_eq!(clause.status(), ClauseStatus::Accepted);
         assert!(!toml::to_string(&clause).unwrap().contains("build-1"));
         assert!(ProvedBuild::real_worker(" ", Path::new("/nonexistent")).is_err());
+
+        // The compiler's digest is kept with the proof.
+        let compiler = "e".repeat(64);
+        clause
+            .mark_proved(
+                &ProvedBuild::real_worker("build-2", Path::new("/nonexistent"))
+                    .unwrap()
+                    .with_compiler(Some(compiler.clone())),
+            )
+            .unwrap();
+        let text = toml::to_string(&clause).unwrap();
+        assert!(
+            text.contains(&format!("compiler = \"{compiler}\"")),
+            "{text}"
+        );
+        assert_eq!(toml::from_str::<Clause>(&text).unwrap(), clause);
 
         let duplicate = toml::from_str::<ContractSet>(
             "[[clauses]]\nid = 'a'\nkind = 'requires'\ntext = 'y ≢ 0'\nstatus = 'accepted'\n\
