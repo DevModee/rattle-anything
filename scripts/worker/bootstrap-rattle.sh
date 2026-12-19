@@ -53,6 +53,10 @@ BAZELISK_VERSION=v1.31.0
 BAZELISK_SHA256=37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1
 RUSTUP_VERSION=1.29.4
 RUSTUP_SHA256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
+# The Bazel that Rattle's .bazelversion names, which Bazelisk downloads and checks against the
+# sha256 of the official bazel-9.3.1-linux-x86_64 release file.
+BAZEL_VERSION=9.3.1
+BAZEL_SHA256=7f775b54bbec487efaf0f49ccda1d2ed02cd34f582edfdd6aeeec76e39ef585c
 
 # The x86-64-v3 features Rattle's code generator assumes, as `rattle-anything doctor` checks them.
 CPU_FLAGS="avx avx2 bmi1 bmi2 f16c fma abm movbe xsave"
@@ -200,19 +204,32 @@ install_bazelisk() {
     say "installed Bazelisk $BAZELISK_VERSION as /usr/local/bin/bazel"
 }
 
+# Bazelisk reads ~/.bazeliskrc in the service and in ssh sessions alike, so every Bazel it
+# downloads for the worker user is checked.
+pin_bazel() {
+    local tmp
+    tmp=$(mktemp)
+    printf 'BAZELISK_VERIFY_SHA256=%s\n' "$BAZEL_SHA256" > "$tmp"
+    install -m 644 -o "$RATTLE_USER" -g "$(id -gn "$RATTLE_USER")" "$tmp" "$home/.bazeliskrc"
+    rm -f "$tmp"
+    say "Bazelisk will check Bazel $BAZEL_VERSION against sha256 $BAZEL_SHA256"
+}
+
 install_rustup() {
     local init
     if [ -x "$home/.cargo/bin/rustup" ]; then
         say "rustup already installed for $RATTLE_USER"
-        return
+    else
+        init=$(mktemp -d)/rustup-init
+        fetch "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-gnu/rustup-init" \
+            "$RUSTUP_SHA256" "$init"
+        chmod 755 "$(dirname "$init")"
+        runuser -u "$RATTLE_USER" -- env HOME="$home" "$init" -y --no-modify-path --profile minimal --default-toolchain none -q
+        rm -rf "$(dirname "$init")"
+        say "installed rustup $RUSTUP_VERSION for $RATTLE_USER"
     fi
-    init=$(mktemp -d)/rustup-init
-    fetch "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-gnu/rustup-init" \
-        "$RUSTUP_SHA256" "$init"
-    chmod 755 "$(dirname "$init")"
-    runuser -u "$RATTLE_USER" -- env HOME="$home" "$init" -y --no-modify-path --profile minimal --default-toolchain none -q
-    rm -rf "$(dirname "$init")"
-    say "installed rustup $RUSTUP_VERSION for $RATTLE_USER"
+    # The pinned rustup stays the one that runs.
+    runuser -u "$RATTLE_USER" -- env HOME="$home" "$home/.cargo/bin/rustup" set auto-self-update disable
 }
 
 as_user() {
@@ -253,6 +270,7 @@ After=network-online.target
 Type=exec
 User=$RATTLE_USER
 EnvironmentFile=$ENV_FILE
+Environment=BAZELISK_VERIFY_SHA256=$BAZEL_SHA256
 ExecStart=/usr/local/bin/bootstrap-rattle.sh
 StandardOutput=append:$home/bootstrap.log
 StandardError=append:$home/bootstrap.log
@@ -289,6 +307,7 @@ system_main() {
     timed preflight preflight
     timed swap add_swap
     timed bazelisk install_bazelisk
+    timed bazel_pin pin_bazel
     timed rustup install_rustup
     install -d -m 700 -o "$RATTLE_USER" -g "$(id -gn "$RATTLE_USER")" "$workdir" "$home/restore"
     [ -e "$home/bootstrap.log" ] || install -m 644 -o "$RATTLE_USER" -g "$(id -gn "$RATTLE_USER")" /dev/null "$home/bootstrap.log"
@@ -367,12 +386,14 @@ restore() {
 }
 
 # As upstream's README says, the first build checks Rattle's logic and standard library. It proves
-# and runs a program that copies its input. The lock file is neither read nor written, so the
-# checkout stays clean.
+# and runs a program that copies its input. Upstream's command leaves the lock file mode at its
+# default, which may rewrite MODULE.bazel.lock; error mode reads the checked-in lock file the
+# same way but fails instead of writing it, so the checkout stays clean and a stale lock file is
+# reported rather than hidden.
 first_build() {
     local output
     (cd "$rattle_root" && bazel --version)
-    output=$(cd "$rattle_root" && echo hello | bazel run --lockfile_mode=off //tests/programs/cat)
+    output=$(cd "$rattle_root" && echo hello | bazel run --lockfile_mode=error //tests/programs/cat)
     [ "$output" = hello ] || die "//tests/programs/cat printed '$output', not 'hello'."
     (cd "$rattle_root" && bazel shutdown)
 }
@@ -380,6 +401,7 @@ first_build() {
 user_main() {
     local mode
     export PATH=$home/.cargo/bin:$PATH
+    export BAZELISK_VERIFY_SHA256=$BAZEL_SHA256
     if done_is_current; then
         say "already done; see $done_file"
         return

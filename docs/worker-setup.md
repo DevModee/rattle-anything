@@ -89,7 +89,7 @@ A build is the port's failure only when Bazel exits 1, a failed target. Any othe
 | File | Runs on | Does |
 | --- | --- | --- |
 | `hetzner-cloud-init.yaml` | the server, at first boot | creates the user `rattle` with your public key, installs the packages, writes `/etc/rattle-worker.env` and `bootstrap-rattle.sh`, and runs it |
-| `bootstrap-rattle.sh` | the server | as root: checks the CPU and RAM, adds a swapfile, installs Bazelisk and rustup (pinned and checked against their sha256), clones Rattle at `RATTLE_REV` into `/home/rattle/rattle` and starts `rattle-bootstrap.service`; as `rattle`: checks the checkout, builds or restores `build/rattle`, runs Rattle's first build and writes `~/bootstrap.DONE` |
+| `bootstrap-rattle.sh` | the server | as root: checks the CPU and RAM, adds a swapfile, installs Bazelisk and rustup (pinned and checked against their sha256; rustup's self-update is off, and Bazelisk checks the Bazel 9.3.1 it downloads against its published sha256), clones Rattle at `RATTLE_REV` into `/home/rattle/rattle` and starts `rattle-bootstrap.service`; as `rattle`: checks the checkout, builds or restores `build/rattle`, runs Rattle's first build and writes `~/bootstrap.DONE` |
 | `save-compiler.sh` | your machine | copies `build/rattle` off the server and checks its sha256 |
 | `demo-real.sh` | your machine | writes the worker profile into a copy of `examples/max`, runs `doctor`, `record`, `scaffold`, `compare`, `infer`, `accept --all`, `prove` and `gate`, and keeps the transcript |
 
@@ -126,7 +126,7 @@ ssh rattle@<SERVER_IP> 'ls bootstrap.*; tail -n 20 bootstrap.log'
 
 The first login asks you to accept the server's host key. The service survives ssh disconnects and reboots, and a bootstrap can print nothing for an hour. When it ends, `~/bootstrap.DONE` holds the Rattle revision, the compiler's sha256, how it got the compiler (`bootstrapped`, `restored` or `kept`) and the seconds each phase took. On failure, `~/bootstrap.FAILED` names the phase; read `~/bootstrap.log`, and as root `/var/log/cloud-init-output.log`. A failed preflight (CPU features, RAM, a key still reading `<SSH_PUBLIC_KEY>`) needs another server. After fixing anything else, `ssh root@<SERVER_IP> systemctl start rattle-bootstrap.service` runs the user part again; a bootstrap always starts over, since Rattle's `bootstrap.sh` deletes its stages first.
 
-The first build is Rattle's own smoke test, `echo hello | bazel run //tests/programs/cat` in `rattle_root`, which checks the logic and standard library and proves and runs a program. It runs with `--lockfile_mode=off`, so the checkout stays clean. Its cache is not shared with rattle-anything's staged workspaces, so the demo's first `compare` and `prove` still compile AnTT and check the logic once more; the demo profile allows two hours per build for that.
+The first build is Rattle's own smoke test, `echo hello | bazel run //tests/programs/cat` in `rattle_root`, which checks the logic and standard library and proves and runs a program. It runs with `--lockfile_mode=error`: it reads Rattle's checked-in `MODULE.bazel.lock` as upstream's command does, but fails instead of rewriting it, so the checkout stays clean. Its cache is not shared with rattle-anything's staged workspaces, so the demo's first `compare` and `prove` still compile AnTT and check the logic once more; the demo profile allows two hours per build for that.
 
 ### 4. Save the compiler
 

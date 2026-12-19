@@ -507,3 +507,25 @@ fn the_service_does_not_hold_up_start_or_boot() {
     }
     assert!(script.contains("systemctl start --no-block rattle-bootstrap.service\n"));
 }
+
+#[test]
+fn bazel_and_rustup_stay_pinned_after_installation() {
+    let script = read("scripts/worker/bootstrap-rattle.sh");
+    let scaffold = read("src/scaffold.rs");
+    let version = scaffold
+        .lines()
+        .find_map(|line| line.strip_prefix("pub const BAZEL_VERSION: &str = \""))
+        .and_then(|rest| rest.strip_suffix("\";"))
+        .unwrap();
+    assert!(script.contains(&format!("\nBAZEL_VERSION={version}\n")));
+    let sha = script
+        .lines()
+        .find_map(|line| line.strip_prefix("BAZEL_SHA256="))
+        .unwrap();
+    assert!(sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(script.contains("Environment=BAZELISK_VERIFY_SHA256=$BAZEL_SHA256\n"));
+    assert!(script.contains("export BAZELISK_VERIFY_SHA256=$BAZEL_SHA256\n"));
+    assert!(script.contains("printf 'BAZELISK_VERIFY_SHA256=%s\\n' \"$BAZEL_SHA256\""));
+    assert!(script.contains("rustup\" set auto-self-update disable\n"));
+    assert!(script.contains("bazel run --lockfile_mode=error //tests/programs/cat"));
+}
