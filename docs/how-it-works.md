@@ -6,7 +6,7 @@
 init -> record -> scaffold -> compare -> infer -> accept -> prove -> gate
 ```
 
-1. **init** writes `rattle-anything.toml`: language (`python` or `cmd`), source file, function name, signature.
+1. **init** writes `rattle-anything.toml`: language (`python` or `cmd`), source file, function name, signature. Generated clauses name parameters as they are, so a parameter cannot be a Rust or Rattle keyword (`ghost` included), `max`, `min`, a word AnTT reserves (`data`, `record`, `module`, `package`, `open`, `elim`, `axiom`, `abbrev`, `unfold`, `unfolding`, `unfoldable`, `ruleset`, `mutual`, `infix`, `infixl`, `infixr`, `Type`, `coe`, `fcoe`, `tcoe`, `com`, `hcom`), `deriving`, `tt`, `specs`, `types` or `contracts`.
 2. **record** runs the original and writes `cases.jsonl` (one line per case: `{"fn","args","ok"}` or `{"fn","args","error"}`) plus a lock holding the sha256 of the cases, original, signature, driver and seed. A crash, timeout or nondeterministic original aborts `record`. Change the original or signature and the lock is stale.
 3. **scaffold** generates the `rattle/` workspace (below). It never overwrites without `--force`.
 4. You write the port in `rattle/port/src/lib.rt`, with no clauses at first.

@@ -167,10 +167,10 @@ impl Sig {
 const RESERVED_NAMES: &[&str] = &[
     "Self", "abstract", "as", "async", "await", "become", "box", "break", "const", "continue",
     "crate", "do", "dyn", "else", "ensures", "enum", "extern", "false", "final", "fn", "for",
-    "gen", "if", "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override",
-    "priv", "pub", "ref", "requires", "result", "return", "self", "static", "struct", "super",
-    "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use", "virtual", "where",
-    "while", "yield",
+    "gen", "ghost", "if", "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut",
+    "override", "priv", "pub", "ref", "requires", "result", "return", "self", "static", "struct",
+    "super", "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use", "virtual",
+    "where", "while", "yield",
 ];
 
 // Names the port's source checks refuse in some position; a project using one could never pass.
@@ -193,6 +193,40 @@ const SCANNED_NAMES: &[&str] = &[
 
 // Prelude functions used by generated clauses; a parameter must not shadow them.
 const PRELUDE_NAMES: &[&str] = &["max", "min"];
+
+// Names a parameter of a proved function cannot have, since generated clauses name every
+// parameter unmarked: the words AnTT reserves (Rattle's REFERENCE.md, "Clauses"), `deriving`,
+// `tt`, which nothing a clause binds may be called, and `specs`, `types` and `contracts`, which
+// would hide those modules from the clause.
+const CLAUSE_RESERVED_NAMES: &[&str] = &[
+    "Type",
+    "abbrev",
+    "axiom",
+    "coe",
+    "com",
+    "contracts",
+    "data",
+    "deriving",
+    "elim",
+    "fcoe",
+    "hcom",
+    "infix",
+    "infixl",
+    "infixr",
+    "module",
+    "mutual",
+    "open",
+    "package",
+    "record",
+    "ruleset",
+    "specs",
+    "tcoe",
+    "tt",
+    "types",
+    "unfold",
+    "unfoldable",
+    "unfolding",
+];
 
 /// Accepts a function name usable in generated Rust and Rattle code.
 pub(crate) fn is_identifier(name: &str) -> bool {
@@ -227,7 +261,9 @@ impl FromStr for Sig {
                 .context("expected a named parameter 'name: type'")?;
             let name = name.trim();
             ensure!(
-                is_identifier(name) && !PRELUDE_NAMES.contains(&name),
+                is_identifier(name)
+                    && !PRELUDE_NAMES.contains(&name)
+                    && !CLAUSE_RESERVED_NAMES.contains(&name),
                 "invalid parameter name {name:?}"
             );
             ensure!(
@@ -890,6 +926,13 @@ mod tests {
             "(cfg: u8) -> u8",
             "(std: u8) -> u8",
             "(path: u8) -> u8",
+            "(ghost: u8) -> u8",
+            "(data: u8) -> u8",
+            "(x: u8, open: u8) -> u8",
+            "(Type: u8) -> u8",
+            "(deriving: u8) -> u8",
+            "(tt: bool) -> bool",
+            "(specs: u8) -> u8",
         ] {
             assert!(source.parse::<Sig>().is_err(), "{source}");
         }
