@@ -176,10 +176,12 @@ fn forbidden(
     for (index, token) in tokens.iter().enumerate() {
         match token.text {
             "unsafe" | "extern" => add(token.line, token.text),
-            "include_str" | "r#include_str"
+            "include" | "include_bytes" | "include_str" | "r#include" | "r#include_bytes"
+            | "r#include_str"
                 if tokens.get(index + 1).is_some_and(|t| t.text == "!") =>
             {
-                add(token.line, "include_str!");
+                let name = token.text.trim_start_matches("r#");
+                add(token.line, &format!("{name}!"));
             }
             _ => {}
         }
@@ -427,18 +429,27 @@ fn pair(entry: &[Token<'_>], opening: &str, original: bool) -> Option<Pair> {
 }
 
 fn mapping<'a>(entry: &'a [Token<'a>], original: bool) -> Option<(&'a [Token<'a>], Value)> {
-    let rhs_len = if entry.last()?.text == "}" { 3 } else { 1 };
-    let (prefix, rhs) = entry.split_at(entry.len().checked_sub(rhs_len)?);
-    let (separator, args) = prefix.split_last()?;
-    if separator.text != "=>" && !(original && separator.text == ":") {
-        return None;
-    }
-    let value = match rhs {
-        [value] => literal(value.text)?,
-        [open, value, close] if open.text == "{" && close.text == "}" => literal(value.text)?,
-        _ => return None,
+    let separator = entry
+        .iter()
+        .rposition(|token| token.text == "=>" || (original && token.text == ":"))?;
+    let (args, rhs) = (&entry[..separator], &entry[separator + 1..]);
+    // `v`, `{ v }`, `return v`, `{ return v; }` and `return v;` all spell the same answer.
+    let rhs = match rhs {
+        [open, inner @ .., close] if open.text == "{" && close.text == "}" => inner,
+        _ => rhs,
     };
-    Some((args, value))
+    let rhs = match rhs {
+        [inner @ .., semicolon] if semicolon.text == ";" => inner,
+        _ => rhs,
+    };
+    let rhs = match rhs {
+        [keyword, inner @ ..] if keyword.text == "return" => inner,
+        _ => rhs,
+    };
+    match rhs {
+        [value] => Some((args, literal(value.text)?)),
+        _ => None,
+    }
 }
 
 fn delimited<'a>(tokens: &'a [Token<'a>]) -> Option<&'a [Token<'a>]> {
@@ -530,6 +541,23 @@ mod tests {
         assert!(found.evidence.contains("(0) => 9"));
         assert!(found.evidence.contains("(1) => 4"));
         assert!(found.evidence.contains("(2) => 7"));
+    }
+
+    #[test]
+    fn rewritten_match_arms_are_still_a_table() {
+        for port in [
+            "match x { 0 => return 9, 1 => return 4, 2 => return 7, _ => x }",
+            "match x { 0 => { return 9; } 1 => { return 4; } 2 => { 7 } _ => x }",
+            "match x { 0 => return 9u8, 1 => { return 0x04; }, 2 => return 7, _ => x }",
+        ] {
+            let findings = check(port, "");
+            assert_eq!(findings.len(), 1, "{port}");
+            assert!(
+                findings[0].evidence.contains("three recorded pairs"),
+                "{port}"
+            );
+        }
+        assert!(check("match x { 0 => return x, 1 => { y; 4 } _ => 7 }", "").is_empty());
     }
 
     #[test]
@@ -664,6 +692,7 @@ mod tests {
         let port = r#"
             include_str /* trivia */ !("other.txt");
             unsafe {}
+            include_bytes!("/tmp/answers.bin"); include!("/tmp/table.rs");
             extern "C" {}
             let path = "data/cases.jsonl";
             let other = "prefix
@@ -684,10 +713,12 @@ mod tests {
             [
                 (2, "include_str!"),
                 (3, "unsafe"),
-                (4, "extern"),
-                (5, "cases.jsonl"),
-                (7, "snapshots.jsonl"),
-                (8, "cases.jsonl"),
+                (4, "include_bytes!"),
+                (4, "include!"),
+                (5, "extern"),
+                (6, "cases.jsonl"),
+                (8, "snapshots.jsonl"),
+                (9, "cases.jsonl"),
             ]
         );
         assert_eq!(check("\"cases.jsonl\"", "").len(), 1);
