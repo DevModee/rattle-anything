@@ -266,7 +266,7 @@ impl WorkerConfig {
         }
     }
 
-    /// Checks field syntax, the fields an ssh worker needs, and the timeout range.
+    /// Checks field syntax, the fields an ssh or local worker needs, and the timeout range.
     pub fn validate(&self) -> Result<()> {
         if let Some(host) = &self.host {
             check_host(host)?;
@@ -281,6 +281,12 @@ impl WorkerConfig {
             ensure!(
                 self.host.is_some() && self.rattle_root.is_some() && self.workdir.is_some(),
                 "an ssh worker needs host, rattle_root and workdir"
+            );
+        }
+        if self.kind == WorkerKind::Local {
+            ensure!(
+                self.rattle_root.is_some(),
+                "a local worker needs rattle_root"
             );
         }
         ensure!(
@@ -695,16 +701,18 @@ mod tests {
         fs::create_dir_all(user_path.parent().unwrap()).unwrap();
         fs::write(
             &user_path,
-            "[worker]\nkind = 'local'\n[workers.fast]\nkind = 'local'\ntimeout_s = 19\n",
+            "[worker]\nkind = 'local'\nrattle_root = '/opt/rattle'\n\
+             [workers.fast]\nkind = 'local'\nrattle_root = '/opt/rattle'\ntimeout_s = 19\n",
         )
         .unwrap();
         let select = |flag, env| {
             resolve_worker(project.path(), Some(home.path()), flag, env).map(|w| w.config)
         };
-        assert_eq!(
-            select(None, None).unwrap(),
-            WorkerConfig::new(WorkerKind::Local)
-        );
+        let local = WorkerConfig {
+            rattle_root: Some("/opt/rattle".into()),
+            ..WorkerConfig::new(WorkerKind::Local)
+        };
+        assert_eq!(select(None, None).unwrap(), local);
         fs::write(
             &local_path,
             concat!(
@@ -748,10 +756,7 @@ mod tests {
             WorkerConfig::new(WorkerKind::Fake)
         );
         assert!(select(Some("unknown"), Some("local")).is_err());
-        assert_eq!(
-            select(Some("local"), None).unwrap(),
-            WorkerConfig::new(WorkerKind::Local)
-        );
+        assert_eq!(select(Some("local"), None).unwrap(), local);
 
         fs::write(local_path, "[worker]\nkind = 'ssh'\nchecked = 'invalid'\n").unwrap();
         assert!(select(None, None).is_err());
@@ -816,6 +821,9 @@ mod tests {
             assert!(config.validate().is_err(), "{missing}");
         }
         let mut local = WorkerConfig::new(WorkerKind::Local);
+        let error = local.validate().unwrap_err();
+        assert!(error.to_string().contains("needs rattle_root"), "{error:#}");
+        local.rattle_root = Some("/opt/rattle".into());
         assert!(local.validate().is_ok());
         local.workdir = Some("/srv/a..b".into());
         assert!(local.validate().is_ok());
@@ -838,7 +846,7 @@ mod tests {
 
         fs::write(
             &user_path,
-            "[worker]\nkind = 'local'\n[workers.u]\nkind = 'fake'\n",
+            "[worker]\nkind = 'local'\nrattle_root = '/opt/rattle'\n[workers.u]\nkind = 'fake'\n",
         )
         .unwrap();
         assert_eq!(
@@ -849,7 +857,8 @@ mod tests {
 
         fs::write(
             project.path().join(MANIFEST_FILE),
-            "[worker]\nkind = 'fake'\n[workers.p]\nkind = 'local'\ntimeout_s = 5\n",
+            "[worker]\nkind = 'fake'\n[workers.p]\nkind = 'local'\nrattle_root = '/opt/rattle'\n\
+             timeout_s = 5\n",
         )
         .unwrap();
         let project_default = resolve(None, None).unwrap();
