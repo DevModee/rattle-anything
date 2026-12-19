@@ -32,6 +32,13 @@ pub fn run_with_timeout(global: &Global, args: &RecordArgs, base: Duration) -> R
         eprintln!("error: --cases must be at least 1");
         return Ok(EXIT_USAGE);
     }
+    if !args.exhaustive && u128::from(args.cases) > domain::EXHAUSTIVE_LIMIT {
+        eprintln!(
+            "error: --cases must be at most {} (2^20)",
+            domain::EXHAUSTIVE_LIMIT
+        );
+        return Ok(EXIT_USAGE);
+    }
 
     let original_path = manifest.original_path(dir);
     let original_bytes = match fs::read(&original_path) {
@@ -524,5 +531,16 @@ mod tests {
             run(&global_for(large.path()), &zero_args).unwrap(),
             EXIT_USAGE
         );
+
+        let huge_args = RecordArgs {
+            cases: 99_999_999_999_999_999,
+            seed: Some(0),
+            exhaustive: false,
+        };
+        assert_eq!(
+            run(&global_for(large.path()), &huge_args).unwrap(),
+            EXIT_USAGE
+        );
+        assert!(!large.path().join(CASES_FILE).exists());
     }
 }

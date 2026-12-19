@@ -55,13 +55,13 @@ Global options: `-C <DIR>` (project directory), `--worker <NAME>`, `--json`. Exi
 | Command | What it does | Flags |
 | --- | --- | --- |
 | `init <DIR>` | Write `rattle-anything.toml` | `--lang python\|cmd`, `--file`, `--fn`, `--sig "(x: u8, y: u8) -> u8"` |
-| `record` | Write `cases.jsonl` and the lock | `--cases N` (default 256), `--seed N`, `--exhaustive` |
+| `record` | Write `cases.jsonl` and the lock | `--cases N` (default 256, at most 2^20), `--seed N`, `--exhaustive` |
 | `scaffold` | Generate the `rattle/` workspace | `--force` |
 | `compare` | Replay recorded cases against the port | `--proved`, `--case N` |
 | `infer` | Mine candidate contracts | |
 | `accept <id...>` | Install and freeze clauses | `--all` |
 | `prove` | Proved build and open goals | `--only PREFIX` (a trial) |
-| `gate` | Run all checks | `--simulated`, `--held-out N`, `--held-out-seed N` |
+| `gate` | Run all checks | `--simulated`, `--held-out N` (1 to 2^20), `--held-out-seed N` |
 | `doctor` | Check tools and worker | |
 | `selftest` | Good port plus cheats on the fake toolchain | `--only NAME` |
 

@@ -141,8 +141,8 @@ pub struct GateArgs {
     /// Check behaviour only; nothing is proved.
     #[arg(long)]
     pub simulated: bool,
-    /// Held-out inputs to check, at least 1 (default: every unrecorded input up to 2^20, else 10,000).
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    /// Held-out inputs to check, 1 to 2^20 (default: every unrecorded input up to 2^20, else 10,000).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=1 << 20))]
     pub held_out: Option<u64>,
     #[arg(long, value_name = "N")]
     pub held_out_seed: Option<u64>,
@@ -291,6 +291,8 @@ mod tests {
         assert!(a.simulated && a.held_out == Some(5) && a.held_out_seed == Some(6));
         let zero = Cli::try_parse_from(["rattle-anything", "gate", "--held-out", "0"]);
         assert!(zero.is_err(), "--held-out 0 would pass the check vacuously");
+        let huge = Cli::try_parse_from(["rattle-anything", "gate", "--held-out", "1048577"]);
+        assert!(huge.is_err());
         let Command::Selftest(a) = parse(&["selftest", "--only", "wrong"]).command else {
             panic!()
         };

@@ -272,6 +272,11 @@ fn tuple_neighbours(sig: &Sig, tuple: &[Value]) -> Vec<Vec<Value>> {
     out
 }
 
+/// Caps a user-supplied count before it is used to preallocate, so a huge count cannot abort.
+fn capacity_hint(count: usize) -> usize {
+    count.min(EXHAUSTIVE_LIMIT as usize)
+}
+
 /// Samples up to `count` unique input tuples for `sig` using `seed`.
 ///
 /// If the entire domain fits within `count`, returns the exhaustive enumeration.
@@ -285,8 +290,8 @@ pub fn sample(sig: &Sig, count: usize, seed: u64) -> Vec<Vec<Value>> {
         return enumerate(sig).expect("domain fits within EXHAUSTIVE_LIMIT");
     }
 
-    let mut seen: HashSet<Vec<Value>> = HashSet::with_capacity(count);
-    let mut out: Vec<Vec<Value>> = Vec::with_capacity(count);
+    let mut seen: HashSet<Vec<Value>> = HashSet::with_capacity(capacity_hint(count));
+    let mut out: Vec<Vec<Value>> = Vec::with_capacity(capacity_hint(count));
 
     for tuple in boundary_tuples(sig) {
         if out.len() >= count {
@@ -425,8 +430,8 @@ fn sample_unrecorded(
     target: usize,
     seed: u64,
 ) -> Vec<Vec<Value>> {
-    let mut emitted: HashSet<Vec<Value>> = HashSet::with_capacity(target);
-    let mut out: Vec<Vec<Value>> = Vec::with_capacity(target);
+    let mut emitted: HashSet<Vec<Value>> = HashSet::with_capacity(capacity_hint(target));
+    let mut out: Vec<Vec<Value>> = Vec::with_capacity(capacity_hint(target));
     let mut rng = SplitMix64::new(seed);
 
     // 1. Any unrecorded boundary and ±1 boundary tuples.
@@ -488,6 +493,12 @@ mod tests {
 
     fn sig(s: &str) -> Sig {
         s.parse().expect("valid sig")
+    }
+
+    #[test]
+    fn capacity_hints_are_capped() {
+        assert_eq!(capacity_hint(256), 256);
+        assert_eq!(capacity_hint(usize::MAX), 1 << 20);
     }
 
     #[test]
