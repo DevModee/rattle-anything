@@ -385,6 +385,16 @@ fn forbidden(
             }
         }
     }
+    // On a crate root, `#![dialect(Rust)]` leaves every function without an IO clause
+    // unconfined, so the confined guard could not call the port (Rattle's REFERENCE.md).
+    if file.ends_with("port/src/lib.rt")
+        && let Some(line) = lexer::rust_dialect(tokens)
+    {
+        add(
+            line,
+            "#![dialect(Rust)] on the port root; keep the root plain and put it in a submodule's file",
+        );
+    }
     // `#[path = "..."] mod m;` compiles a file outside the scanned port sources.
     for attribute in lexer::attributes(tokens) {
         if tokens[attribute.open + 1..attribute.close]
@@ -723,6 +733,21 @@ mod tests {
 
     fn check(port: &str, original: &str) -> Vec<Finding> {
         scan(&[(PORT, port)], &cases(), original, CASES_FILE)
+    }
+
+    #[test]
+    fn the_rust_dialect_is_refused_only_on_the_port_root() {
+        let dialect = "#![dialect(Rust)]\npub fn f(x: u8) -> u8 { x }\n";
+        let findings = check(dialect, "");
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].kind, FindingKind::Forbidden);
+        assert_eq!(findings[0].line, 1);
+        assert!(findings[0].evidence.contains("port root"));
+        let sources = [
+            (PORT, "mod all;\npub use all::*;\n"),
+            ("rattle/port/src/all.rt", dialect),
+        ];
+        assert!(scan(&sources, &cases(), "", CASES_FILE).is_empty());
     }
 
     #[test]

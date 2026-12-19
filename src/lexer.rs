@@ -190,6 +190,19 @@ pub fn close(tokens: &[Token<'_>], open: usize) -> Option<usize> {
 }
 
 /// Every attribute in `tokens`, outer and inner, in source order.
+/// The line of the first `#![dialect(Rust)]`, which makes Rattle check a module's arithmetic.
+pub fn rust_dialect(tokens: &[Token<'_>]) -> Option<usize> {
+    attributes(tokens).into_iter().find_map(|attribute| {
+        let content = &tokens[attribute.open + 1..attribute.close];
+        (attribute.inner
+            && content
+                .first()
+                .is_some_and(|name| name.is_keyword("dialect"))
+            && content.iter().any(|token| token.is_keyword("Rust")))
+        .then(|| tokens[attribute.hash].line)
+    })
+}
+
 pub fn attributes(tokens: &[Token<'_>]) -> Vec<Attribute> {
     let mut found = Vec::new();
     for (hash, token) in tokens.iter().enumerate() {

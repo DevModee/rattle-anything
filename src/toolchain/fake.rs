@@ -61,8 +61,15 @@ impl Toolchain for Fake {
         let mut rust_dialect = false;
         for path in &ports {
             let source = read(path.to_str().context("port path is not UTF-8")?)?;
-            rust_dialect |= declares_rust_dialect(&source)
+            let declared = declares_rust_dialect(&source)
                 .with_context(|| format!("fake toolchain cannot read {}", path.display()))?;
+            // A Rust-dialect root is unconfined, and the confined guard could not call it.
+            ensure!(
+                !(declared && path == Path::new(PORT)),
+                "{PORT} declares #![dialect(Rust)], so Rattle could not call the port from the \
+                 guard; keep the root plain and put the attribute in a submodule's file"
+            );
+            rust_dialect |= declared;
             let relative = path
                 .strip_prefix("port/src")
                 .expect("port sources live under port/src");
@@ -170,15 +177,7 @@ impl Staged for FakeStage {
 
 // Whether a module declares `#![dialect(Rust)]`, which makes Rattle check its arithmetic.
 fn declares_rust_dialect(source: &str) -> Result<bool> {
-    let tokens = lexer::lex(source)?.tokens;
-    Ok(lexer::attributes(&tokens).iter().any(|attribute| {
-        let content = &tokens[attribute.open + 1..attribute.close];
-        attribute.inner
-            && content
-                .first()
-                .is_some_and(|name| name.is_keyword("dialect"))
-            && content.iter().any(|token| token.is_keyword("Rust"))
-    }))
+    Ok(lexer::rust_dialect(&lexer::lex(source)?.tokens).is_some())
 }
 
 // Only remove recognized attributes and clauses in function signatures. Keeping the
@@ -300,9 +299,8 @@ fn main() {
 
     #[test]
     fn compiles_and_runs_the_harness_without_verification() {
-        let workspace = fixture(
-            r#"
-#![dialect(Rust)]
+        // Rattle's pattern for Rust-dialect code: a plain root and a submodule with the attribute.
+        let dialect = r#"#![dialect(Rust)]
 #[total]
 pub fn f(x: u8) -> u8
     requires { x ≢ 0 }
@@ -311,12 +309,11 @@ pub fn f(x: u8) -> u8
     if x == 5 { panic!("port panicked"); }
     x + 1
 }
-"#,
-        );
-        let mut staged = Fake::new(&WorkerConfig::new(WorkerKind::Fake))
-            .unwrap()
-            .stage(workspace.path())
-            .unwrap();
+"#;
+        let workspace = fixture("mod all;\npub use all::*;\n");
+        fs::write(workspace.path().join("port/src/all.rt"), dialect).unwrap();
+        let fake = Fake::new(&WorkerConfig::new(WorkerKind::Fake)).unwrap();
+        let mut staged = fake.stage(workspace.path()).unwrap();
         let report = staged.build(BuildMode::Proved).unwrap();
         assert!(report.success, "{}", report.log);
         assert!(!report.real_proved);
@@ -338,6 +335,11 @@ pub fn f(x: u8) -> u8
         let trial = staged.build(BuildMode::Trial { only: "f".into() }).unwrap();
         assert!(trial.success && !trial.real_proved);
         assert!(staged.run_cases(&cases, ScalarType::U8).is_err());
+
+        // On the root, the attribute would leave the port unconfined.
+        fs::write(workspace.path().join(PORT), dialect).unwrap();
+        let error = fake.stage(workspace.path()).err().unwrap();
+        assert!(format!("{error:#}").contains("submodule"), "{error:#}");
     }
 
     fn scaffolded(func: &str, sig: &str, requires: Option<&str>, port: &str) -> tempfile::TempDir {
