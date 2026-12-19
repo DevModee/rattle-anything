@@ -590,6 +590,24 @@ pub fn f(x: u8) -> u8
     }
 
     #[test]
+    fn a_stack_overflow_is_overflow_not_abort() {
+        let deep =
+            fixture("pub fn f(x: u8) -> u8 { if x == 3 { f(x).wrapping_add(1) } else { x } }\n");
+        let mut staged = Fake::new(&WorkerConfig::new(WorkerKind::Fake))
+            .unwrap()
+            .stage(deep.path())
+            .unwrap();
+        let report = staged.build(BuildMode::Unproved).unwrap();
+        assert!(report.success, "{}", report.log);
+        assert_eq!(
+            staged
+                .run_cases(&["3".into(), "4".into()], ScalarType::U8)
+                .unwrap(),
+            [Outcome::Overflow, Outcome::Ok(Value::UInt(4))]
+        );
+    }
+
+    #[test]
     fn refuses_invalid_clauses_and_unsupported_dialect_code() {
         let fake = Fake::new(&WorkerConfig::new(WorkerKind::Fake)).unwrap();
         let invalid = fixture("pub fn f(x: u8) -> u8 requires { x ≢ 0");

@@ -696,21 +696,6 @@ impl Harness {
         let stderr = receive(&self.stderr, deadline)?;
         let stderr = String::from_utf8_lossy(&stderr);
         let code = status.code();
-        if matches!(runtime, Runtime::Ssh) {
-            if code == Some(255) {
-                return Err(
-                    WorkerUnavailable(format!("SSH connection lost: {}", stderr.trim())).into(),
-                );
-            }
-            if code == Some(124) {
-                return Ok(Outcome::Timeout);
-            }
-        }
-        ensure!(
-            !status.success() && !matches!(code, Some(126 | 127)),
-            "harness ended without a response ({status}): {}",
-            stderr.trim()
-        );
         #[cfg(unix)]
         let signal = {
             use std::os::unix::process::ExitStatusExt;
@@ -718,13 +703,51 @@ impl Harness {
         };
         #[cfg(not(unix))]
         let signal = None;
-        Ok(
-            if signal == Some(5) || (matches!(runtime, Runtime::Ssh) && code == Some(133)) {
-                Outcome::Overflow
-            } else {
-                Outcome::Abort
+        // Only the ways a port itself stops count as its outcome: on Rattle a panic is SIGILL
+        // and a stack overflow SIGTRAP (128 + signal through the SSH shell); the fake's panic
+        // exits 101 and its stack overflow aborts with Rust's message. Anything else, such as
+        // SIGKILL or a missing stage, is not an answer from the port.
+        let outcome = match runtime {
+            Runtime::Ssh => match code {
+                Some(255) => {
+                    return Err(WorkerUnavailable(format!(
+                        "SSH connection lost: {}",
+                        stderr.trim()
+                    ))
+                    .into());
+                }
+                // `CHECK_STAGED` in ssh.rs exits 125 when the stage directory is gone.
+                Some(125) => {
+                    return Err(WorkerUnavailable(format!(
+                        "the staged workspace is gone: {}",
+                        stderr.trim()
+                    ))
+                    .into());
+                }
+                Some(124) => Some(Outcome::Timeout),
+                Some(132) => Some(Outcome::Abort),
+                Some(133) => Some(Outcome::Overflow),
+                _ => None,
             },
-        )
+            Runtime::Local => match (signal, code) {
+                (Some(4), _) | (_, Some(132)) => Some(Outcome::Abort),
+                (Some(5), _) | (_, Some(133)) => Some(Outcome::Overflow),
+                _ => None,
+            },
+            Runtime::Fake => match (signal, code) {
+                (_, Some(101)) => Some(Outcome::Abort),
+                (Some(6), _) if stderr.contains("has overflowed its stack") => {
+                    Some(Outcome::Overflow)
+                }
+                _ => None,
+            },
+        };
+        outcome.with_context(|| {
+            format!(
+                "harness ended without a response ({status}): {}",
+                stderr.trim()
+            )
+        })
     }
 }
 
@@ -888,6 +911,61 @@ done"#;
                 Outcome::Ok(Value::UInt(1)),
             ],
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_port_failures_count_as_abort_or_overflow() {
+        let run = |script: &str, runtime: Runtime| {
+            let script = script.to_owned();
+            replay(
+                move || {
+                    let mut command = Command::new("sh");
+                    command.args(["-c", &script]);
+                    command
+                },
+                &["1".to_owned()],
+                ScalarType::U8,
+                Duration::from_secs(5),
+                runtime,
+            )
+        };
+        let error =
+            |script: &str, runtime: Runtime| format!("{:#}", run(script, runtime).unwrap_err());
+        assert_eq!(
+            run("read -r x; kill -ILL $$", Runtime::Local).unwrap(),
+            [Outcome::Abort]
+        );
+        assert!(error("read -r x; kill -KILL $$", Runtime::Local).contains("without a response"));
+        assert!(error("read -r x; kill -SEGV $$", Runtime::Local).contains("without a response"));
+        assert!(error("read -r x; exit 1", Runtime::Local).contains("without a response"));
+        assert_eq!(
+            run("read -r x; exit 132", Runtime::Ssh).unwrap(),
+            [Outcome::Abort]
+        );
+        assert_eq!(
+            run("read -r x; exit 133", Runtime::Ssh).unwrap(),
+            [Outcome::Overflow]
+        );
+        let gone = run("read -r x; exit 125", Runtime::Ssh).unwrap_err();
+        assert!(
+            gone.chain().any(|cause| cause.is::<WorkerUnavailable>()),
+            "{gone:#}"
+        );
+        assert!(error("read -r x; exit 137", Runtime::Ssh).contains("without a response"));
+        assert_eq!(
+            run("read -r x; exit 101", Runtime::Fake).unwrap(),
+            [Outcome::Abort]
+        );
+        assert_eq!(
+            run(
+                "read -r x; echo \"thread 'main' has overflowed its stack\" >&2; kill -ABRT $$",
+                Runtime::Fake
+            )
+            .unwrap(),
+            [Outcome::Overflow]
+        );
+        assert!(error("read -r x; kill -ABRT $$", Runtime::Fake).contains("without a response"));
     }
 
     #[cfg(unix)]
