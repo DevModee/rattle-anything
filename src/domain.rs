@@ -351,7 +351,9 @@ pub fn inputs_for_record(
 ///   returns every unrecorded tuple in the domain.
 /// - When `limit` is `Some(n)` and at most `n` unrecorded tuples exist in an exhaustive-eligible
 ///   domain, returns all remaining unrecorded tuples.
-/// - Otherwise samples `limit.unwrap_or(DEFAULT_HELD_OUT)` unique unrecorded tuples
+/// - Otherwise, in an exhaustive-eligible domain, returns `n` of the unrecorded tuples:
+///   unrecorded boundary values first, then a shuffle of the rest reproducible from `seed`.
+/// - In a larger domain, samples `limit.unwrap_or(DEFAULT_HELD_OUT)` unique unrecorded tuples
 ///   reproducibly from `seed`, prioritizing unrecorded boundary values and ±1 neighbours.
 pub fn held_out(sig: &Sig, recorded: &[Case], limit: Option<usize>, seed: u64) -> Vec<Vec<Value>> {
     let recorded_tuples: Vec<Vec<Value>> = recorded.iter().map(|c| c.args.clone()).collect();
@@ -386,24 +388,21 @@ pub fn held_out_from_tuples(
             return unrecorded;
         }
 
-        // When requesting a large fraction of the remaining domain, prioritize unrecorded
-        // boundaries and Fisher-Yates shuffle the rest with SplitMix64 to avoid collision loops.
-        if target.saturating_mul(2) >= unrecorded.len() {
-            let boundary_set: HashSet<Vec<Value>> = boundary_tuples(sig).into_iter().collect();
-            let (mut prioritized, mut rest): (Vec<Vec<Value>>, Vec<Vec<Value>>) = unrecorded
-                .into_iter()
-                .partition(|tuple| boundary_set.contains(tuple));
-            let mut rng = SplitMix64::new(seed);
-            for i in (1..rest.len()).rev() {
-                let j = rng.next_usize(i + 1);
-                rest.swap(i, j);
-            }
-            prioritized.extend(rest);
-            prioritized.truncate(target);
-            return prioritized;
+        // The unrecorded inputs are already listed, so take unrecorded boundaries first and a
+        // SplitMix64 Fisher-Yates shuffle of the rest. Rejection sampling could stop short when
+        // nearly the whole domain is recorded.
+        let boundary_set: HashSet<Vec<Value>> = boundary_tuples(sig).into_iter().collect();
+        let (mut prioritized, mut rest): (Vec<Vec<Value>>, Vec<Vec<Value>>) = unrecorded
+            .into_iter()
+            .partition(|tuple| boundary_set.contains(tuple));
+        let mut rng = SplitMix64::new(seed);
+        for i in (1..rest.len()).rev() {
+            let j = rng.next_usize(i + 1);
+            rest.swap(i, j);
         }
-
-        return sample_unrecorded(sig, recorded, &recorded_set, target, seed);
+        prioritized.extend(rest);
+        prioritized.truncate(target);
+        return prioritized;
     }
 
     let target = limit.unwrap_or(DEFAULT_HELD_OUT);
@@ -501,6 +500,17 @@ mod tests {
 
     fn sig(s: &str) -> Sig {
         s.parse().expect("valid sig")
+    }
+
+    #[test]
+    fn a_nearly_recorded_domain_still_yields_the_requested_count() {
+        let s = sig("(x: u16) -> u16");
+        let recorded: Vec<Vec<Value>> = (0..65_500u64).map(|x| vec![Value::UInt(x)]).collect();
+        for seed in 0..6 {
+            let sample = held_out_from_tuples(&s, &recorded, Some(10), seed);
+            assert_eq!(sample.len(), 10, "seed {seed}");
+            assert!(sample.iter().all(|tuple| !recorded.contains(tuple)));
+        }
     }
 
     #[test]
