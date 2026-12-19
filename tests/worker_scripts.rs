@@ -417,3 +417,76 @@ fn settings_are_checked_before_anything_runs() {
         assert!(stderr.contains(message), "{key}: {stderr}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn an_earlier_compiler_counts_only_for_its_own_revision() {
+    use std::os::unix::fs::PermissionsExt;
+    if Command::new("sha256sum").arg("--version").output().is_err() {
+        eprintln!("skipped: no sha256sum");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let compiler = home.join("rattle/rattle/build/rattle");
+    fs::create_dir_all(compiler.parent().unwrap()).unwrap();
+    fs::write(&compiler, "compiler one").unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = repo().join("scripts/worker/bootstrap-rattle.sh");
+    let other_rev = "1".repeat(40);
+    let check = |snippet: &str, rev: &str| {
+        let mut command = Command::new("bash");
+        command
+            .arg("-c")
+            .arg(format!(". \"$BOOTSTRAP\"\n{snippet}"))
+            .env("BOOTSTRAP", &script)
+            .env("RATTLE_ENV_FILE", "/nonexistent/rattle-worker.env")
+            .env("HOME", home)
+            .env("RATTLE_USER", "nobody-here")
+            .env("RATTLE_REV", rev);
+        command.output().unwrap().status.success()
+    };
+    let digest = |text: &str| {
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg("printf '%s' \"$1\" | sha256sum | cut -d ' ' -f 1")
+            .arg("sh")
+            .arg(text)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let one = digest("compiler one");
+    let done = |rev: &str, sha: &str| {
+        fs::write(
+            home.join("bootstrap.DONE"),
+            format!("status=done\nrev={rev}\ncompiler=bootstrapped\ncompiler_sha256={sha}\n"),
+        )
+        .unwrap();
+    };
+
+    assert!(check("record_compiler", PINNED_REV));
+    assert_eq!(
+        fs::read_to_string(home.join("bootstrap.compiler")).unwrap(),
+        format!("{one} {PINNED_REV}\n")
+    );
+    done(PINNED_REV, &one);
+    assert!(check("have_compiler && done_is_current", PINNED_REV));
+    // A new revision neither reuses the old compiler nor takes the old marker.
+    assert!(!check("have_compiler", &other_rev));
+    assert!(!check("done_is_current", &other_rev));
+    // A marker naming another revision or compiler does not count.
+    done(&other_rev, &one);
+    assert!(!check("done_is_current", PINNED_REV));
+    done(PINNED_REV, &"0".repeat(64));
+    assert!(!check("done_is_current", PINNED_REV));
+    done(PINNED_REV, &one);
+    // A compiler changed since it was recorded does not count either.
+    fs::write(&compiler, "compiler two").unwrap();
+    assert!(!check("have_compiler", PINNED_REV));
+    assert!(!check("done_is_current", PINNED_REV));
+    // Nor does a record without its revision, as earlier versions of the script wrote it.
+    fs::write(&compiler, "compiler one").unwrap();
+    fs::write(home.join("bootstrap.compiler"), format!("{one}\n")).unwrap();
+    assert!(!check("have_compiler", PINNED_REV));
+}

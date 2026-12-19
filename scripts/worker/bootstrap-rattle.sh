@@ -18,7 +18,8 @@
 #   DRY_RUN=1               stop before cloning and bootstrapping
 #
 # Results, in the worker user's home: bootstrap.log, and bootstrap.DONE or bootstrap.FAILED with
-# the timings. bootstrap.compiler keeps the sha256 of a compiler this script built or restored.
+# the timings. bootstrap.compiler keeps the sha256 and Rattle revision of a compiler this script
+# built or restored; a later run reuses that compiler only for the same revision.
 set -euo pipefail
 
 ENV_FILE=${RATTLE_ENV_FILE:-/etc/rattle-worker.env}
@@ -245,7 +246,6 @@ start_service() {
 Description=Build or restore Rattle's compiler for rattle-anything
 Wants=network-online.target
 After=network-online.target
-ConditionPathExists=!$done_file
 
 [Service]
 Type=oneshot
@@ -315,10 +315,26 @@ compiler_sha() {
     sha_of "$rattle_root/build/rattle"
 }
 
-# The compiler from an earlier run of this script, if it is still there unchanged.
+# Records the compiler now in build/rattle as built or restored for RATTLE_REV.
+record_compiler() {
+    printf '%s %s\n' "$(compiler_sha)" "$RATTLE_REV" > "$compiler_file"
+}
+
+# The compiler from an earlier run of this script, if it is still there unchanged, was made
+# for RATTLE_REV and, when restoring, is the one asked for.
 have_compiler() {
-    [ -x "$rattle_root/build/rattle" ] && [ -s "$compiler_file" ] && [ "$(compiler_sha)" = "$(cat "$compiler_file")" ] &&
-        { ! restoring || [ "$(cat "$compiler_file")" = "$RATTLE_COMPILER_SHA256" ]; }
+    local sha
+    [ -x "$rattle_root/build/rattle" ] && [ -s "$compiler_file" ] || return 1
+    sha=$(compiler_sha)
+    [ "$(cat "$compiler_file")" = "$sha $RATTLE_REV" ] || return 1
+    ! restoring || [ "$sha" = "$RATTLE_COMPILER_SHA256" ]
+}
+
+# bootstrap.DONE counts only if it names RATTLE_REV and the compiler now in build/rattle.
+done_is_current() {
+    [ -f "$done_file" ] && have_compiler &&
+        grep -qx "rev=$RATTLE_REV" "$done_file" &&
+        grep -qx "compiler_sha256=$(compiler_sha)" "$done_file"
 }
 
 bootstrap() {
@@ -327,7 +343,7 @@ bootstrap() {
     # releases may not install one implicitly.
     (cd "$checkout/antt" && rustup toolchain install && rustup target add x86_64-unknown-linux-musl)
     (cd "$rattle_root" && ./bootstrap.sh)
-    compiler_sha > "$compiler_file"
+    record_compiler
 }
 
 restore() {
@@ -346,7 +362,7 @@ restore() {
     fi
     install -D -m 755 "$saved" "$rattle_root/build/rattle"
     [ "$(compiler_sha)" = "$RATTLE_COMPILER_SHA256" ] || die "The installed compiler has another sha256."
-    compiler_sha > "$compiler_file"
+    record_compiler
 }
 
 # As upstream's README says, the first build checks Rattle's logic and standard library. It proves
@@ -363,11 +379,16 @@ first_build() {
 user_main() {
     local mode
     export PATH=$home/.cargo/bin:$PATH
-    if [ -f "$done_file" ] && have_compiler; then
+    if done_is_current; then
         say "already done; see $done_file"
         return
     fi
-    rm -f "$failed_file" "$done_file"
+    rm -f "$failed_file" "$done_file" "$compiler_file.stale"
+    if [ -f "$compiler_file" ] && ! have_compiler; then
+        # Another revision's or a changed compiler is never reused or stamped with this one.
+        mv "$compiler_file" "$compiler_file.stale"
+        say "not reusing the compiler from an earlier run; see $compiler_file.stale"
+    fi
     say "rattle-anything worker setup at Rattle $RATTLE_REV"
     timed settings check_settings
     timed preflight preflight
