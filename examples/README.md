@@ -13,7 +13,8 @@ Each example is a Python original, a `rattle-anything.toml` written by
 reject each one.
 
 - `wrong/lib.rt`: computes the minimum, so recorded cases disagree.
-- `vacuous/lib.rt`: the `max` port with `requires { 0 ≡ 1 }`; the guard skips every input.
+- `vacuous/lib.rt`: the `max` port with `requires { 0 ≡ 1 }`. Unaccepted, it is not in the guard, so
+  `compare` passes it and the gate's `contracts` check rejects it; accepted, the guard skips every input.
 - `decoy/lib.rt`: the accepted `max` clauses moved onto a second `pub fn max` hidden in
   a module, leaving the `max` the harness calls without contracts.
 - `table/lib.rt`: hard-codes all 256 pairs `record` writes for `max` (seed 0) and falls

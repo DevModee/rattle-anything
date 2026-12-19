@@ -434,6 +434,8 @@ mod tests {
         let temp = prepare("max");
         replace_port(temp.path(), "vacuous");
         // Install the same precondition in the generated guard so the harness can refuse it.
+        // As shipped, the guard holds only accepted clauses: compare then passes this port
+        // and the gate's `contracts` check is what rejects it.
         scaffold_guard(temp.path(), "0 ≡ 1");
         let (code, output) = invoke(temp.path(), &["--worker", "fake", "--json"]);
         assert_eq!(code, EXIT_FAIL, "{output}");

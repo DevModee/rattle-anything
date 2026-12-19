@@ -40,9 +40,9 @@ Both kinds of case are counted. A lost worker connection exits 3.
 | --- | --- |
 | `recording` | The lock still matches cases, original, signature, driver and seed. |
 | `held-out` | Inputs never recorded: all of them if the domain is at most 2^20, otherwise seeded, boundary and neighbour values. |
-| `tables` | No recorded answers spelled out in the port (at least 3 argument-result pairs or 8 consecutive results). Pairs already in the original are excused. |
+| `tables` | No recorded answers spelled out in the port (at least 3 argument-result pairs or 8 consecutive results). Pairs already in the original are excused. A correct truth table over the whole domain, such as `match (a, b)` over four `bool` pairs, is flagged too unless the original spells the same pairs. |
 | `sources` | Everything except your `port/` globs is byte-equal to regenerated output; no stray files; the port does not name the recording or use `include_str!`, `unsafe` or `extern`. |
-| `contracts` | Accepted clauses are verbatim in the port and the stored hashes match. |
+| `contracts` | Accepted clauses are verbatim on the one `pub fn NAME` in the port and the stored hashes match. Clauses the port adds on its own, such as a vacuous `requires`, fail here; `compare` installs only accepted clauses in the guard, so it does not see them. |
 | `verdict` | A real `proved` build exists, and that binary is the one replayed. |
 
 `gate --simulated` checks behavior only, skips the verdict, prints `SIMULATED — nothing was proved`, and records no status. Plain `gate` needs a real `proved` verdict.
