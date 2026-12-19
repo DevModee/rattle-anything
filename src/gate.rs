@@ -257,7 +257,13 @@ pub fn gate_with(
     let tables = check_tables(&cases, &inventory, &findings);
     let sources = check_sources(dir, &manifest, &inventory, &findings);
     let contracts = check_contracts(dir);
-    let verdict = check_verdict(args.simulated, worker, &build, contracts.passed());
+    let verdict = check_verdict(
+        args.simulated,
+        worker,
+        &build,
+        contracts.passed(),
+        recording.passed() && sources.passed(),
+    );
 
     let behavior = if [&recording, &held_out, &tables, &sources]
         .iter()
@@ -538,7 +544,13 @@ fn check_contracts(dir: &Path) -> Check {
     }
 }
 
-fn check_verdict(simulated: bool, worker: WorkerKind, build: &Build, contracts: bool) -> Check {
+fn check_verdict(
+    simulated: bool,
+    worker: WorkerKind,
+    build: &Build,
+    contracts: bool,
+    sources: bool,
+) -> Check {
     const NAME: &str = "verdict";
     if simulated {
         return Check {
@@ -558,6 +570,9 @@ fn check_verdict(simulated: bool, worker: WorkerKind, build: &Build, contracts: 
             }
             Some(_) if !build.replayed => Some("the proved binary was not replayed".to_owned()),
             Some(_) if !contracts => Some("the proved contracts are not frozen".to_owned()),
+            Some(_) if !sources => {
+                Some("the recording or the port sources failed their checks".to_owned())
+            }
             Some(_) => None,
         }
     };
@@ -961,6 +976,22 @@ mod tests {
         assert!(report.failed().is_empty());
         assert_eq!(report.report.verification, Verification::Simulated);
         assert_eq!(check(&report, "verdict").status, Status::Skip);
+    }
+
+    #[test]
+    fn verdict_fails_when_the_sources_fail() {
+        let project = accepted();
+        fs::write(project.path().join(WORKSPACE_DIR).join("stray.txt"), "x").unwrap();
+        let report = gate_with(
+            project.path(),
+            &args(false, Some(8)),
+            WorkerKind::Local,
+            &mock(true, false),
+        )
+        .unwrap();
+        assert_eq!(report.failed(), ["sources", "verdict"]);
+        assert!(check(&report, "verdict").detail.contains("port sources"));
+        assert_eq!(report.report.verification, Verification::Failed);
     }
 
     #[test]
