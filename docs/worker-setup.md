@@ -41,9 +41,24 @@ checked = "off"
 
 Paths must be absolute, match `[A-Za-z0-9._/-]`, contain no `..` and resolve under `workdir`. For ssh, `host`, `rattle_root` and `workdir` are required.
 
+### Named profiles
+
+Either file may also hold `[workers.NAME]` tables with the same fields, for example:
+
+```toml
+[workers.fast]
+kind = "local"
+rattle_root = "/home/build/rattle/rattle"
+workdir = "/home/build/work"
+```
+
+### Selecting a worker
+
+`--worker` and `RATTLE_ANYTHING_WORKER` take a name. A name selects the `[workers.NAME]` profile from the project file, then the user file. If no profile has that name and it is a backend name (`ssh`, `local` or `fake`), it selects a `[worker]` table of that kind, or that backend with default settings. Any other name fails with `unknown worker`. The ssh `host` is not a worker name. `--worker fake` needs no configuration and runs the fake toolchain.
+
 ### Precedence
 
-`--worker` > `RATTLE_ANYTHING_WORKER` > project config > user config.
+`--worker` > `RATTLE_ANYTHING_WORKER` > project config > user config. An empty `RATTLE_ANYTHING_WORKER` counts as unset. With no name and no `[worker]` table, commands that need a worker exit 2.
 
 ## Check it
 

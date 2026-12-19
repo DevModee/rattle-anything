@@ -11,11 +11,13 @@ Unofficial; not affiliated with or endorsed by Anthropic. This skill drives the 
 
 1. `rattle-anything doctor` to see what is available.
 2. `rattle-anything init <dir> --lang python --file <file> --fn <name> --sig "(x: u8, y: u8) -> u8"`.
-3. `rattle-anything record`, then `scaffold`.
-4. Write the port in `rattle/port/src/lib.rt` by hand, without clauses.
+3. `rattle-anything -C <dir> record`, then `scaffold`.
+4. Write the port in `<dir>/rattle/port/src/lib.rt` by hand, without clauses.
 5. `compare`, then `infer`.
 6. Show the candidates to the user. Run `accept <id...>` only for ids the user approves.
 7. `prove`, then `gate` (or `gate --simulated` without a real worker).
+
+Run every step after `init <dir>` with `-C <dir>`. Without a configured worker, `doctor`, `compare` and `gate` exit 2; add `--worker fake` (or set `[worker] kind = "fake"` in `<dir>/rattle-anything.toml`) to run the pipeline on the fake toolchain. Everything it reports is SIMULATED.
 
 Add `--json` for machine-readable output. Exit codes: 0 pass, 1 check failed, 2 usage or config, 3 worker unavailable.
 

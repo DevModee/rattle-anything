@@ -31,6 +31,8 @@ not proved: equivalence with the original
 
 Each cheat (a hard-coded table, the wrong function, a vacuous `requires`, a harness that bypasses the port, edited recordings or build files, and others) must fail on the named check. Everything it reports is **SIMULATED**.
 
+To run the manual pipeline (`doctor`, `compare`, `gate` and the rest) without Rattle, pass `--worker fake` or set `[worker] kind = "fake"` in `rattle-anything.toml`; without a worker these commands exit 2. After `init <dir>`, run each step with `-C <dir>`.
+
 ## Install
 
 From source, in a clone:
