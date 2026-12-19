@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::cli::{EXIT_PASS, EXIT_USAGE, Global, ScaffoldArgs};
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, PortOptions};
 use crate::model::{
     CONTRACTS_FILE, ClauseKind, ClauseStatus, ContractSet, Parameter, ScalarType, Sig, write_atomic,
 };
@@ -61,8 +61,24 @@ pub fn is_user_owned(path: &str) -> bool {
 ///
 /// The output depends only on the arguments. Accepted and proved clauses appear in the
 /// port skeleton and the guard; candidates are ignored. `@RATTLE_ROOT@` is left in place.
-pub fn render(func: &str, sig: &Sig, contracts: &ContractSet) -> Result<BTreeMap<String, String>> {
+pub fn render(
+    func: &str,
+    sig: &Sig,
+    port: &PortOptions,
+    contracts: &ContractSet,
+) -> Result<BTreeMap<String, String>> {
     let installed = installed_clauses(contracts);
+    // Every crate that depends on the port has to list the port's axioms too.
+    let axioms = if port.axioms.is_empty() {
+        String::new()
+    } else {
+        let quoted: Vec<String> = port.axioms.iter().map(|a| format!("\"{a}\"")).collect();
+        format!("    axioms = [{}],\n", quoted.join(", "))
+    };
+    let mut port_attrs = axioms.clone();
+    if port.const_eval {
+        port_attrs.push_str("    const_eval = True,\n");
+    }
     let params = rust_params(sig);
     let result = sig.result().to_string();
     let mut clauses = String::new();
@@ -95,6 +111,8 @@ pub fn render(func: &str, sig: &Sig, contracts: &ContractSet) -> Result<BTreeMap
         ("CLAUSES", clauses.as_str()),
         ("PARSE", parse.as_str()),
         ("HELPERS", helpers),
+        ("AXIOMS", axioms.as_str()),
+        ("PORT_ATTRS", port_attrs.as_str()),
     ];
     let mut files = BTreeMap::new();
     for (path, template) in [
@@ -204,7 +222,7 @@ fn scaffold(dir: &Path, force: bool) -> Result<Written> {
     } else {
         ContractSet::default()
     };
-    let files = render(&manifest.func, &manifest.sig, &contracts)?;
+    let files = render(&manifest.func, &manifest.sig, &manifest.port, &contracts)?;
     let root = dir.join(WORKSPACE_DIR);
     let mut conflicts = Vec::new();
     for (path, content) in &files {
@@ -604,31 +622,52 @@ mod tests {
 
     #[test]
     fn golden_max() {
-        let files = render("max", &sig("(x: u8, y: u8) -> u8"), &max_contracts()).unwrap();
+        let files = render(
+            "max",
+            &sig("(x: u8, y: u8) -> u8"),
+            &PortOptions::default(),
+            &max_contracts(),
+        )
+        .unwrap();
         check_golden("max", &files);
     }
 
     #[test]
     fn golden_div() {
-        let files = render("div", &sig("(x: u8, y: u8) -> u8"), &div_contracts()).unwrap();
+        let files = render(
+            "div",
+            &sig("(x: u8, y: u8) -> u8"),
+            &PortOptions::default(),
+            &div_contracts(),
+        )
+        .unwrap();
         check_golden("div", &files);
     }
 
     #[test]
     fn render_is_deterministic_and_ignores_candidates() {
         let s = sig("(x: u8, y: u8) -> u8");
-        let a = render("max", &s, &max_contracts()).unwrap();
-        assert_eq!(a, render("max", &s, &max_contracts()).unwrap());
+        let a = render("max", &s, &PortOptions::default(), &max_contracts()).unwrap();
+        assert_eq!(
+            a,
+            render("max", &s, &PortOptions::default(), &max_contracts()).unwrap()
+        );
         assert!(a[PORT_LIB].contains("    ensures { result ≡ max x y }\n"));
         assert!(!a[PORT_LIB].contains("x ≤ result"));
-        let bare = render("max", &s, &ContractSet::default()).unwrap();
+        let bare = render("max", &s, &PortOptions::default(), &ContractSet::default()).unwrap();
         assert!(!bare.contains_key(PORT_PROOFS_LIB));
         assert!(bare[GUARD_LIB].contains("if true {"));
     }
 
     #[test]
     fn workspace_layout_and_placeholders() {
-        let files = render("max", &sig("(x: u8, y: u8) -> u8"), &max_contracts()).unwrap();
+        let files = render(
+            "max",
+            &sig("(x: u8, y: u8) -> u8"),
+            &PortOptions::default(),
+            &max_contracts(),
+        )
+        .unwrap();
         assert_eq!(files[".bazelversion"].trim(), BAZEL_VERSION);
         assert!(files["MODULE.bazel"].contains("path = \"@RATTLE_ROOT@\""));
         assert!(files[".bazelrc"].contains("try-import @RATTLE_ROOT@/user.bazelrc"));
@@ -651,8 +690,39 @@ mod tests {
     }
 
     #[test]
+    fn port_options_reach_every_crate_that_needs_them() {
+        let port = PortOptions {
+            const_eval: true,
+            axioms: vec!["Prim.Axiom.lem".into(), "Prim.Axiom.ac".into()],
+        };
+        let files = render("max", &sig("(x: u8, y: u8) -> u8"), &port, &max_contracts()).unwrap();
+        let axioms = "    axioms = [\"Prim.Axiom.lem\", \"Prim.Axiom.ac\"],\n";
+        assert!(files["port/BUILD.bazel"].ends_with(&format!(
+            "    name = \"port\",\n{axioms}    const_eval = True,\n)\n"
+        )));
+        assert!(files["guard/BUILD.bazel"].ends_with(&format!("[\"//port\"],\n{axioms})\n")));
+        assert!(!files["guard/BUILD.bazel"].contains("const_eval"));
+        assert_eq!(files["harness/BUILD.bazel"].matches(axioms).count(), 2);
+        // Without options the BUILD files are the plain ones the goldens hold.
+        let plain = render(
+            "max",
+            &sig("(x: u8, y: u8) -> u8"),
+            &PortOptions::default(),
+            &max_contracts(),
+        )
+        .unwrap();
+        assert!(plain["port/BUILD.bazel"].ends_with("    name = \"port\",\n)\n"));
+    }
+
+    #[test]
     fn root_module_pins_antts_toolchain_and_rattles_options() {
-        let files = render("max", &sig("(x: u8, y: u8) -> u8"), &max_contracts()).unwrap();
+        let files = render(
+            "max",
+            &sig("(x: u8, y: u8) -> u8"),
+            &PortOptions::default(),
+            &max_contracts(),
+        )
+        .unwrap();
         let module = &files["MODULE.bazel"];
         assert!(module.contains("bazel_dep(name = \"rules_rust\", version = \"0.74.0\")"));
         assert!(module.contains("versions = [\"nightly/2026-08-15\"]"));
@@ -673,7 +743,13 @@ mod tests {
     #[test]
     fn harness_calls_only_the_guard() {
         for (func, contracts) in [("max", max_contracts()), ("div", div_contracts())] {
-            let files = render(func, &sig("(x: u8, y: u8) -> u8"), &contracts).unwrap();
+            let files = render(
+                func,
+                &sig("(x: u8, y: u8) -> u8"),
+                &PortOptions::default(),
+                &contracts,
+            )
+            .unwrap();
             let main = &files["harness/src/main.rs"];
             assert!(main.contains(&format!("guard::{func}(arg0, arg1)")));
             assert!(!main.contains("port::"));
@@ -689,6 +765,7 @@ mod tests {
         let files = render(
             "pick",
             &sig("(a: u64, b: bool, c: u16) -> bool"),
+            &PortOptions::default(),
             &ContractSet::default(),
         )
         .unwrap();
@@ -699,7 +776,13 @@ mod tests {
         assert!(main.contains("guard::pick(arg0, arg1, arg2)"));
         assert!(main.contains("fn flag(word: &str) -> bool"));
         assert!(main.ends_with("}\n"));
-        let max = render("max", &sig("(x: u8, y: u8) -> u8"), &ContractSet::default()).unwrap();
+        let max = render(
+            "max",
+            &sig("(x: u8, y: u8) -> u8"),
+            &PortOptions::default(),
+            &ContractSet::default(),
+        )
+        .unwrap();
         assert!(!max["harness/src/main.rs"].contains("fn flag"));
     }
 
@@ -755,7 +838,7 @@ mod tests {
             clauses: vec![accepted("a", ClauseKind::Requires, "specs.ok x")],
             ..ContractSet::default()
         };
-        assert!(render("f", &s, &bad).is_err());
+        assert!(render("f", &s, &PortOptions::default(), &bad).is_err());
     }
 
     #[test]
@@ -805,6 +888,7 @@ mod tests {
             file: PathBuf::from("max.py"),
             func: "max".to_owned(),
             sig: sig("(x: u8, y: u8) -> u8"),
+            port: Default::default(),
             worker: None,
             workers: BTreeMap::new(),
         };
@@ -829,7 +913,13 @@ mod tests {
         let g = global(temp.path());
         assert_eq!(run(&g, &ScaffoldArgs { force: false }).unwrap(), EXIT_PASS);
         let tree = read_tree(&temp.path().join(WORKSPACE_DIR));
-        let expected = render("max", &sig("(x: u8, y: u8) -> u8"), &max_contracts()).unwrap();
+        let expected = render(
+            "max",
+            &sig("(x: u8, y: u8) -> u8"),
+            &PortOptions::default(),
+            &max_contracts(),
+        )
+        .unwrap();
         assert_eq!(tree, expected);
         // A rerun with nothing changed overwrites nothing and succeeds.
         assert_eq!(run(&g, &ScaffoldArgs { force: false }).unwrap(), EXIT_PASS);

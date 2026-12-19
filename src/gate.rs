@@ -318,6 +318,7 @@ pub fn gate_with(
         &build,
         contracts.passed(),
         recording.passed() && sources.passed(),
+        &manifest.port.axioms,
     );
 
     let behavior = if [&recording, &held_out, &tables, &sources]
@@ -587,10 +588,11 @@ fn check_sources(
     } else {
         ContractSet::default()
     };
-    let mut generated = match scaffold::render(&manifest.func, &manifest.sig, &contracts) {
-        Ok(files) => files,
-        Err(error) => return Check::fail(NAME, format!("rendering the scaffold: {error:#}")),
-    };
+    let mut generated =
+        match scaffold::render(&manifest.func, &manifest.sig, &manifest.port, &contracts) {
+            Ok(files) => files,
+            Err(error) => return Check::fail(NAME, format!("rendering the scaffold: {error:#}")),
+        };
     generated.retain(|path, _| !scaffold::is_user_owned(path));
 
     let mut problems = inventory.problems.clone();
@@ -660,6 +662,7 @@ fn check_verdict(
     build: &Build,
     contracts: bool,
     sources: bool,
+    axioms: &[String],
 ) -> Check {
     const NAME: &str = "verdict";
     if simulated {
@@ -706,11 +709,16 @@ fn check_verdict(
                     format!("; trusted {count} prechecked proof archives, sha256 {digest}")
                 })
                 .unwrap_or_default();
+            let assumed = if axioms.is_empty() {
+                String::new()
+            } else {
+                format!("; assuming the axioms {}", axioms.join(", "))
+            };
             Check::pass(
                 NAME,
                 format!(
                     "proved build {id} is the binary that was replayed; Rattle {revision}, \
-                     compiler sha256 {compiler}{prechecked}"
+                     compiler sha256 {compiler}{prechecked}{assumed}"
                 ),
             )
         }
@@ -1044,6 +1052,33 @@ mod tests {
             built: Cell::new(0),
             replayed: Rc::default(),
         }
+    }
+
+    #[test]
+    fn verdict_names_the_axioms_the_port_allows() {
+        let project = accepted();
+        let dir = project.path();
+        let path = dir.join(manifest::MANIFEST_FILE);
+        let mut text_now = fs::read_to_string(&path).unwrap();
+        text_now.push_str("\n[port]\naxioms = [\"Prim.Axiom.lem\"]\n");
+        fs::write(&path, text_now).unwrap();
+        let loaded = Manifest::load(dir).unwrap();
+        let contracts = ContractSet::load(dir).unwrap();
+        let files = scaffold::render(&loaded.func, &loaded.sig, &loaded.port, &contracts).unwrap();
+        for (file, content) in files {
+            if !scaffold::is_user_owned(&file) {
+                fs::write(dir.join(scaffold::WORKSPACE_DIR).join(file), content).unwrap();
+            }
+        }
+
+        let plain = args(false, Some(32));
+        let report = gate_with(dir, &plain, WorkerKind::Local, &mock(true, false)).unwrap();
+        assert!(report.failed().is_empty(), "{}", text(&report));
+        let verdict = &check(&report, "verdict").detail;
+        assert!(
+            verdict.contains("; assuming the axioms Prim.Axiom.lem"),
+            "{verdict}"
+        );
     }
 
     #[test]

@@ -24,6 +24,16 @@ init -> record -> scaffold -> compare -> infer -> accept -> prove -> gate
 - `guard/` is generated: a wrapper per function that tests the accepted `requires` and returns `None` when it does not hold.
 - `harness/` is generated: a `harness` binary (and `harness.fast`, which is not proved). It calls only `guard`, never a function with a `requires` directly.
 
+Every `BUILD.bazel` is generated, so the rule attributes a port may need go in a `[port]` table of `rattle-anything.toml`, and `scaffold --force` renders them:
+
+```toml
+[port]
+const_eval = true                 # thread_local!, or a constant or static that calls the library
+axioms = ["Prim.Axiom.lem"]       # classical axioms: Prim.Axiom.lem and Prim.Axiom.ac only
+```
+
+`const_eval` goes on the port. `axioms` goes on the port, the guard and both harness binaries, since every crate that depends on the port has to list them; the gate's verdict line then ends with `assuming the axioms ...`. Both change `port/BUILD.bazel`, so they are part of the port fingerprint that a `proved` status is bound to. Rattle's `logic` (custom AnTT libraries) and `unproved` (modules a theorem leaves out) attributes are not offered: the first needs targets outside the generated workspace, and the second would let a verdict leave part of the port unproved.
+
 ## Outcome matrix
 
 The original gives `ok` or `error`. The port gives `ok`, `skip` (guard refused), `abort` (a panic: SIGILL; exit 101 on the fake), `overflow` (Rattle's runtime overflow, out of stack, a type too deep or too large, or out of table space: SIGTRAP; Rust's stack-overflow abort on the fake), `crash` (SIGBUS, SIGFPE or SIGSEGV) or `timeout`. A harness that ends any other way, such as SIGKILL, is a replay error, not an answer.

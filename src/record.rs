@@ -224,6 +224,7 @@ mod tests {
             file: PathBuf::from(file),
             func: func.to_owned(),
             sig: sig.parse().unwrap(),
+            port: Default::default(),
             worker: None,
             workers: BTreeMap::new(),
         };

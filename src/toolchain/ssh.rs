@@ -398,6 +398,7 @@ mod tests {
             "max",
             &"(x: u8, y: u8) -> u8".parse().unwrap(),
             &Default::default(),
+            &Default::default(),
         )
         .unwrap();
         let extra = [

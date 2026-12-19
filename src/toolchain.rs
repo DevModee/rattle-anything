@@ -566,7 +566,7 @@ fn generated_files(workspace: &Path) -> Result<BTreeMap<String, String>> {
     } else {
         ContractSet::default()
     };
-    let mut files = scaffold::render(&manifest.func, &manifest.sig, &contracts)?;
+    let mut files = scaffold::render(&manifest.func, &manifest.sig, &manifest.port, &contracts)?;
     files.retain(|path, _| !scaffold::is_user_owned(path));
     Ok(files)
 }

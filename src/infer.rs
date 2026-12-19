@@ -1833,6 +1833,7 @@ mod tests {
             file: PathBuf::from("original/max.py"),
             func: "max".to_owned(),
             sig: "(x: u8, y: u8) -> u8".parse().unwrap(),
+            port: Default::default(),
             worker: None,
             workers: Default::default(),
         };
@@ -1994,6 +1995,7 @@ mod tests {
             file: PathBuf::from("original/max.py"),
             func: "max".to_owned(),
             sig: "(x: u8, y: u8) -> u8".parse().unwrap(),
+            port: Default::default(),
             worker: None,
             workers: Default::default(),
         };

@@ -408,7 +408,12 @@ impl Project {
         project.write(&port_lib(), MAX_PORT)?;
         project.record()?;
         let manifest = Manifest::load(project.path())?;
-        let files = scaffold::render(&manifest.func, &manifest.sig, &Default::default())?;
+        let files = scaffold::render(
+            &manifest.func,
+            &manifest.sig,
+            &manifest.port,
+            &Default::default(),
+        )?;
         for (path, content) in files {
             if !scaffold::is_user_owned(&path) {
                 project.write(&format!("{WORKSPACE_DIR}/{path}"), &content)?;

@@ -350,7 +350,8 @@ pub fn f(x: u8) -> u8
             contracts.clauses.push(clause);
         }
         let workspace = tempfile::tempdir().unwrap();
-        let files = scaffold::render(func, &sig.parse().unwrap(), &contracts).unwrap();
+        let files =
+            scaffold::render(func, &sig.parse().unwrap(), &Default::default(), &contracts).unwrap();
         for (path, content) in files {
             let path = workspace.path().join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();

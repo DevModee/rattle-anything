@@ -45,6 +45,9 @@ pub struct Manifest {
     pub func: String,
     /// Signature of the original and the port.
     pub sig: Sig,
+    /// Rule attributes for the port's crates, rendered into their generated BUILD files.
+    #[serde(default, skip_serializing_if = "PortOptions::is_default")]
+    pub port: PortOptions,
     /// Optional default worker for this project.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker: Option<WorkerConfig>,
@@ -106,6 +109,45 @@ impl Manifest {
             !self.file.as_os_str().is_empty(),
             "original file path is empty"
         );
+        self.port.validate().context("invalid [port] table")
+    }
+}
+
+/// The axioms of Rattle's logic that a port may allow, as its `axioms` rule attribute.
+pub const PORT_AXIOMS: [&str; 2] = ["Prim.Axiom.lem", "Prim.Axiom.ac"];
+
+/// The `[port]` table: Rattle rule attributes that a port may need and cannot write itself,
+/// since every BUILD file of the workspace is generated.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortOptions {
+    /// Rattle's `const_eval`: the port's constants or statics call into the library, as
+    /// `thread_local!` or `AtomicUsize::new(0)` do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub const_eval: bool,
+    /// Rattle's `axioms`: classical axioms that the port's specs and proofs may use. Every
+    /// crate that depends on the port lists them too, and the gate's verdict names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub axioms: Vec<String>,
+}
+
+impl PortOptions {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn validate(&self) -> Result<()> {
+        for (index, axiom) in self.axioms.iter().enumerate() {
+            ensure!(
+                PORT_AXIOMS.contains(&axiom.as_str()),
+                "unknown axiom {axiom:?}; a port may allow {}",
+                PORT_AXIOMS.join(" and ")
+            );
+            ensure!(
+                !self.axioms[..index].contains(axiom),
+                "axiom {axiom:?} is listed twice"
+            );
+        }
         Ok(())
     }
 }
@@ -126,6 +168,7 @@ pub fn init(global: &Global, args: &InitArgs) -> Result<i32> {
         file: file.clone(),
         func: func.clone(),
         sig: sig.parse()?,
+        port: PortOptions::default(),
         worker: None,
         workers: BTreeMap::new(),
     };
@@ -712,6 +755,37 @@ mod tests {
                 .is_some_and(|e| e.kind() == ErrorKind::AlreadyExists)
         }));
         assert_eq!(fs::read_to_string(path).unwrap(), text);
+    }
+
+    #[test]
+    fn port_table_takes_only_rattles_logic_axioms() {
+        let base = "lang = \"python\"\nfile = \"o.py\"\nfn = \"f\"\nsig = \"(x: u8) -> u8\"\n";
+        let load = |port: &str| {
+            let temp = tempfile::tempdir().unwrap();
+            fs::write(temp.path().join(MANIFEST_FILE), format!("{base}{port}")).unwrap();
+            Manifest::load(temp.path())
+        };
+        let manifest =
+            load("[port]\nconst_eval = true\naxioms = [\"Prim.Axiom.ac\", \"Prim.Axiom.lem\"]\n")
+                .unwrap();
+        assert!(manifest.port.const_eval);
+        assert_eq!(manifest.port.axioms, ["Prim.Axiom.ac", "Prim.Axiom.lem"]);
+        assert_eq!(
+            toml::from_str::<Manifest>(&toml::to_string(&manifest).unwrap()).unwrap(),
+            manifest
+        );
+        assert_eq!(load("").unwrap().port, PortOptions::default());
+        for (port, message) in [
+            ("[port]\naxioms = [\"app::ffi::*\"]\n", "unknown axiom"),
+            (
+                "[port]\naxioms = [\"Prim.Axiom.lem\", \"Prim.Axiom.lem\"]\n",
+                "listed twice",
+            ),
+            ("[port]\nunproved = [\"io\"]\n", "unknown field"),
+        ] {
+            let error = format!("{:#}", load(port).unwrap_err());
+            assert!(error.contains(message), "{port}: {error}");
+        }
     }
 
     #[test]
