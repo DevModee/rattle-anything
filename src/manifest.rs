@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cli::{EXIT_PASS, EXIT_USAGE, Global, InitArgs, Lang};
-use crate::model::{Sig, is_identifier};
+use crate::model::{Case, Sig, encode_cases, is_identifier, write_atomic};
 
 /// Project manifest filename.
 pub const MANIFEST_FILE: &str = "rattle-anything.toml";
@@ -306,6 +306,48 @@ pub fn sha256(data: &[u8]) -> String {
     hex
 }
 
+/// SHA-256 of a directory tree, as frozen in `contracts.toml`'s `specs_sha256`.
+///
+/// Regular files are listed recursively by `/`-separated relative path in byte order; the
+/// hashed text holds one `PATH\0FILE_SHA256\n` line per file. Symlinks and other non-regular
+/// entries are rejected, and a missing directory is an error.
+pub fn tree_sha256(dir: &Path) -> Result<String> {
+    fn walk(dir: &Path, prefix: &str, files: &mut Vec<(String, PathBuf)>) -> Result<()> {
+        let entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name
+                .to_str()
+                .with_context(|| format!("{} is not UTF-8", path.display()))?;
+            let relative = format!("{prefix}{name}");
+            let kind = entry
+                .file_type()
+                .with_context(|| format!("inspecting {}", path.display()))?;
+            if kind.is_dir() {
+                walk(&path, &format!("{relative}/"), files)?;
+            } else if kind.is_file() {
+                files.push((relative, path));
+            } else {
+                return Err(anyhow!("{} is not a regular file", path.display()));
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    walk(dir, "", &mut files)?;
+    files.sort();
+    let mut listing = String::new();
+    for (relative, path) in files {
+        let data = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        writeln!(listing, "{relative}\0{}", sha256(&data))
+            .expect("writing to a String cannot fail");
+    }
+    Ok(sha256(listing.as_bytes()))
+}
+
 /// Fingerprints binding a recording to its inputs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -335,6 +377,32 @@ impl Lock {
             seed,
             seed_sha256: sha256(seed.to_string().as_bytes()),
         }
+    }
+
+    /// Computes the lock for a recording, hashing exactly the bytes `write_cases` stores.
+    pub fn for_cases(
+        cases: &[Case],
+        original: &[u8],
+        sig: &Sig,
+        driver: &[u8],
+        seed: u64,
+    ) -> Result<Self> {
+        Ok(Self::new(
+            &encode_cases(cases)?,
+            original,
+            sig,
+            driver,
+            seed,
+        ))
+    }
+
+    /// Atomically writes the lock as pretty JSON with a trailing newline to `path`, the file
+    /// itself.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let mut data = serde_json::to_vec_pretty(self)
+            .with_context(|| format!("serializing {}", path.display()))?;
+        data.push(b'\n');
+        write_atomic(path, &data)
     }
 
     /// Reads the project's persisted recording lock.
@@ -603,5 +671,61 @@ mod tests {
         let mut edited = loaded.clone();
         edited.seed = 0;
         assert_eq!(edited.stale_fields(&lock), ["seed"]);
+    }
+
+    #[test]
+    fn lock_save_round_trips_and_hashes_written_cases() {
+        let temp = tempfile::tempdir().unwrap();
+        let cases_path = temp.path().join(crate::model::CASES_FILE);
+        let cases = vec![
+            Case::from_json_line(r#"{"fn":"max","args":[1,2],"ok":2}"#).unwrap(),
+            Case::from_json_line(r#"{"fn":"max","args":[3,0],"ok":3}"#).unwrap(),
+        ];
+        crate::model::write_cases(&cases_path, &cases).unwrap();
+        let sig: Sig = "(x: u8, y: u8) -> u8".parse().unwrap();
+        let lock = Lock::for_cases(&cases, b"source", &sig, b"driver", 7).unwrap();
+        assert_eq!(lock.cases_sha256, sha256(&fs::read(&cases_path).unwrap()));
+
+        let lock_path = temp.path().join(LOCK_FILE);
+        lock.save(&lock_path).unwrap();
+        let text = fs::read_to_string(&lock_path).unwrap();
+        assert!(text.ends_with("}\n"));
+        assert_eq!(Lock::load(temp.path()).unwrap(), lock);
+        lock.save(&lock_path).unwrap();
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), text);
+    }
+
+    #[test]
+    fn tree_hash_tracks_paths_and_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let specs = temp.path().join("specs");
+        assert!(tree_sha256(&specs).is_err());
+        fs::create_dir_all(specs.join("nested")).unwrap();
+        let empty = tree_sha256(&specs).unwrap();
+        assert_eq!(empty, sha256(b""));
+        fs::write(specs.join("A.antt"), "a").unwrap();
+        fs::write(specs.join("nested/B.antt"), "b").unwrap();
+        let hash = tree_sha256(&specs).unwrap();
+        assert_eq!(
+            hash,
+            sha256(
+                format!(
+                    "A.antt\0{}\nnested/B.antt\0{}\n",
+                    sha256(b"a"),
+                    sha256(b"b")
+                )
+                .as_bytes()
+            )
+        );
+        fs::write(specs.join("nested/B.antt"), "c").unwrap();
+        assert_ne!(tree_sha256(&specs).unwrap(), hash);
+        fs::write(specs.join("nested/B.antt"), "b").unwrap();
+        fs::rename(specs.join("nested/B.antt"), specs.join("B.antt")).unwrap();
+        assert_ne!(tree_sha256(&specs).unwrap(), hash);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(specs.join("A.antt"), specs.join("link")).unwrap();
+            assert!(tree_sha256(&specs).is_err());
+        }
     }
 }

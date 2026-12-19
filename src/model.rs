@@ -2,9 +2,12 @@
 //! Shared signatures, recording and harness formats, and contract lifecycle.
 
 use std::fmt;
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -444,6 +447,7 @@ impl ProvedBuild {
 
 /// The clause digest and build that justify a `proved` status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Proof {
     digest: String,
     build: String,
@@ -465,7 +469,9 @@ pub struct Clause {
     proof: Option<Proof>,
 }
 
+// Unknown keys are rejected here because `Clause` deserializes through this struct.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ClauseFields {
     id: String,
     kind: ClauseKind,
@@ -501,12 +507,18 @@ impl TryFrom<ClauseFields> for Clause {
     }
 }
 
+impl ClauseKind {
+    /// Returns the Rattle keyword for the clause.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Requires => "requires",
+            Self::Ensures => "ensures",
+        }
+    }
+}
+
 fn clause_digest(kind: ClauseKind, text: &str) -> String {
-    let kind = match kind {
-        ClauseKind::Requires => "requires",
-        ClauseKind::Ensures => "ensures",
-    };
-    crate::manifest::sha256(format!("{kind}\n{text}").as_bytes())
+    crate::manifest::sha256(format!("{}\n{text}", kind.as_str()).as_bytes())
 }
 
 impl Clause {
@@ -577,13 +589,29 @@ impl Clause {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ContractSetFields")]
 pub struct ContractSet {
+    /// Frozen [`ContractSet::accepted_clauses_sha256`] recorded when clauses were accepted.
+    ///
+    /// None until the first `accept`. A mismatch means an accepted clause was edited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clauses_sha256: Option<String>,
+    /// Frozen [`crate::manifest::tree_sha256`] of `rattle/port/specs/` recorded at `accept`.
+    ///
+    /// None until the first `accept`. A mismatch means a spec file was added, removed or edited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub specs_sha256: Option<String>,
     /// Clauses in their deterministic emission order.
     #[serde(default)]
     pub clauses: Vec<Clause>,
 }
 
+// Unknown keys are rejected here because `ContractSet` deserializes through this struct.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ContractSetFields {
+    #[serde(default)]
+    clauses_sha256: Option<String>,
+    #[serde(default)]
+    specs_sha256: Option<String>,
     #[serde(default)]
     clauses: Vec<Clause>,
 }
@@ -602,6 +630,8 @@ impl TryFrom<ContractSetFields> for ContractSet {
             );
         }
         Ok(Self {
+            clauses_sha256: fields.clauses_sha256,
+            specs_sha256: fields.specs_sha256,
             clauses: fields.clauses,
         })
     }
@@ -615,6 +645,98 @@ impl ContractSet {
             fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
+
+    /// Atomically writes the set as TOML with a trailing newline to `path`, the file itself.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let mut text =
+            toml::to_string(self).with_context(|| format!("serializing {}", path.display()))?;
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        write_atomic(path, text.as_bytes())
+    }
+
+    /// SHA-256 over the accepted and proved clauses, in order, ignoring ids and evidence.
+    ///
+    /// The hashed bytes are the compact JSON array `[["KIND","TEXT"],...]`.
+    pub fn accepted_clauses_sha256(&self) -> String {
+        let accepted: Vec<(&str, &str)> = self
+            .clauses
+            .iter()
+            .filter(|clause| clause.status != ClauseStatus::Candidate)
+            .map(|clause| (clause.kind.as_str(), clause.text.as_str()))
+            .collect();
+        let json = serde_json::to_vec(&accepted).expect("string pairs always serialize");
+        crate::manifest::sha256(&json)
+    }
+}
+
+/// Encodes a recording exactly as [`write_cases`] stores it: one compact JSON object per line,
+/// each terminated by `\n`.
+pub fn encode_cases(cases: &[Case]) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    for case in cases {
+        serde_json::to_writer(&mut data, case).context("encoding a case")?;
+        data.push(b'\n');
+    }
+    Ok(data)
+}
+
+/// Reads a recording, rejecting blank and malformed lines with their 1-based line number.
+pub fn read_cases(path: &Path) -> Result<Vec<Case>> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    text.split_terminator('\n')
+        .enumerate()
+        .map(|(index, line)| {
+            let number = index + 1;
+            ensure!(
+                !line.trim().is_empty(),
+                "{}:{number}: blank line",
+                path.display()
+            );
+            Case::from_json_line(line)
+                .with_context(|| format!("{}:{number}: invalid case", path.display()))
+        })
+        .collect()
+}
+
+/// Atomically writes the bytes produced by [`encode_cases`] to `path`.
+pub fn write_cases(path: &Path, cases: &[Case]) -> Result<()> {
+    write_atomic(path, &encode_cases(cases)?)
+}
+
+/// Replaces `path` with `data` by writing a fresh temporary file in the same directory and
+/// renaming it over the target. On failure the previous file, if any, is left untouched.
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .with_context(|| format!("{} has no file name", path.display()))?;
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(format!(
+        ".tmp-{}-{}",
+        process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temp: PathBuf = path.with_file_name(temp_name);
+    let result = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .with_context(|| format!("creating {}", temp.display()))
+        .and_then(|mut file| {
+            file.write_all(data)
+                .and_then(|()| file.sync_all())
+                .with_context(|| format!("writing {}", temp.display()))
+        })
+        .and_then(|()| {
+            fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -824,6 +946,7 @@ mod tests {
             assert_eq!(clause.status(), status);
             let set = ContractSet {
                 clauses: vec![clause.clone()],
+                ..ContractSet::default()
             };
             let text = toml::to_string(&set).unwrap();
             assert!(text.contains("[[clauses]]"));
@@ -862,6 +985,7 @@ mod tests {
             .unwrap();
         let text = toml::to_string(&ContractSet {
             clauses: vec![clause.clone()],
+            ..ContractSet::default()
         })
         .unwrap();
         let edited: ContractSet =
@@ -881,5 +1005,151 @@ mod tests {
              [[clauses]]\nid = 'a'\nkind = 'ensures'\ntext = 'x ≤ result'\nstatus = 'accepted'\n",
         );
         assert!(duplicate.is_err());
+    }
+
+    #[test]
+    fn contract_set_save_round_trips_with_frozen_hashes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(CONTRACTS_FILE);
+        let mut accepted = Clause::candidate("max", ClauseKind::Ensures, "result ≡ max x y", 256);
+        accepted.accept();
+        let mut set = ContractSet {
+            clauses: vec![
+                accepted,
+                Clause::candidate("lo", ClauseKind::Ensures, "x ≤ result", 256),
+            ],
+            ..ContractSet::default()
+        };
+        set.clauses_sha256 = Some(set.accepted_clauses_sha256());
+        set.specs_sha256 = Some("0".repeat(64));
+        set.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with('\n'));
+        assert!(text.starts_with("clauses_sha256 = "));
+        assert_eq!(ContractSet::load(temp.path()).unwrap(), set);
+        set.save(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+
+        assert_eq!(
+            set.accepted_clauses_sha256(),
+            crate::manifest::sha256(r#"[["ensures","result ≡ max x y"]]"#.as_bytes())
+        );
+        let unaccepted = set.accepted_clauses_sha256();
+        set.clauses[1].accept();
+        assert_ne!(set.accepted_clauses_sha256(), unaccepted);
+        let mut edited = set.clone();
+        edited.clauses[0].text = "result ≡ min x y".into();
+        assert_ne!(
+            edited.accepted_clauses_sha256(),
+            set.accepted_clauses_sha256()
+        );
+        let mut swapped = set.clone();
+        swapped.clauses.swap(0, 1);
+        assert_ne!(
+            swapped.accepted_clauses_sha256(),
+            set.accepted_clauses_sha256()
+        );
+        let mut renamed = set.clone();
+        renamed.clauses[0].id = "other".into();
+        assert_eq!(
+            renamed.accepted_clauses_sha256(),
+            set.accepted_clauses_sha256()
+        );
+    }
+
+    #[test]
+    fn contract_files_reject_unknown_keys() {
+        for text in [
+            "extra = 1\n",
+            "[[clauses]]\nid = 'a'\nkind = 'requires'\ntext = 'y ≢ 0'\nstatus = 'accepted'\nnote = 'x'\n",
+            "[[clauses]]\nid = 'a'\nkind = 'requires'\ntext = 'y ≢ 0'\nstatus = 'proved'\n\
+             [clauses.proof]\ndigest = 'd'\nbuild = 'b'\nextra = 1\n",
+        ] {
+            assert!(toml::from_str::<ContractSet>(text).is_err(), "{text}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_atomic_write_keeps_previous_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(CONTRACTS_FILE);
+        let old = ContractSet::default();
+        old.save(&path).unwrap();
+        let before = fs::read(&path).unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let new = ContractSet {
+            clauses: vec![Clause::candidate("a", ClauseKind::Requires, "y ≢ 0", 1)],
+            ..ContractSet::default()
+        };
+        let saved = new.save(&path);
+        let cases = write_cases(&temp.path().join(CASES_FILE), &[]);
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(saved.is_err());
+        assert!(cases.is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_write_goes_through_a_temporary_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("target");
+        fs::write(&path, "old").unwrap();
+        // A directory squatting on the rename target makes only the final rename fail.
+        let blocked = temp.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("child"), "").unwrap();
+        assert!(write_atomic(&blocked, b"new").is_err());
+        assert!(blocked.is_dir());
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let mut names: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["blocked", "target"]);
+    }
+
+    #[test]
+    fn cases_file_round_trips_and_rejects_bad_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(CASES_FILE);
+        let cases = vec![
+            Case::from_json_line(r#"{"fn":"div","args":[4,2],"ok":2}"#).unwrap(),
+            Case::from_json_line(r#"{"fn":"div","args":[4,0],"error":"zero"}"#).unwrap(),
+        ];
+        write_cases(&path, &cases).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(
+            bytes,
+            concat!(
+                "{\"fn\":\"div\",\"args\":[4,2],\"ok\":2}\n",
+                "{\"fn\":\"div\",\"args\":[4,0],\"error\":\"zero\"}\n",
+            )
+            .as_bytes()
+        );
+        assert_eq!(bytes, encode_cases(&cases).unwrap());
+        assert_eq!(read_cases(&path).unwrap(), cases);
+        write_cases(&path, &[]).unwrap();
+        assert!(read_cases(&path).unwrap().is_empty());
+
+        for (text, line) in [
+            (
+                "{\"fn\":\"f\",\"args\":[1],\"ok\":1}\n\n{\"fn\":\"f\",\"args\":[2],\"ok\":2}\n",
+                ":2:",
+            ),
+            ("{\"fn\":\"f\",\"args\":[1],\"ok\":1}\n  \n", ":2:"),
+            ("{\"fn\":\"f\",\"args\":[1],\"ok\":1}\ngarbage\n", ":2:"),
+            ("{\"fn\":\"f\",\"args\":[1]}\n", ":1:"),
+        ] {
+            fs::write(&path, text).unwrap();
+            let error = format!("{:#}", read_cases(&path).unwrap_err());
+            assert!(error.contains(line), "{text:?}: {error}");
+        }
     }
 }
