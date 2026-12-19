@@ -37,10 +37,12 @@ if test -n "$rattle_root" && test -f "$rattle_root/MODULE.bazel"; then
     if test -n "$top"; then
         top=$(cd -- "$top" 2>/dev/null && pwd -P) || top=
     fi
-    if test -z "$top" || test "$top" != "$root"; then
-        printf 'checkout\tnot the top of a Git checkout (top level: %s)\n' "${top:-none}"
-    elif changes=$(git -C "$rattle_root" status --porcelain --untracked-files=all 2>/dev/null); then
-        changes=$(printf '%s\n' "$changes" | grep -Ev '^(.. user\.bazelrc)?$' | head -n 5 | tr '\n' ' ')
+    # Rattle's module is the `rattle` folder of its repository, which also holds the `antt`
+    # and `x86-model` folders the build reads, so the whole checkout must be clean.
+    if test -z "$top" || { test "$top" != "$root" && test "$top/rattle" != "$root"; }; then
+        printf 'checkout\tneither the top of a Git checkout nor its rattle folder (top level: %s)\n' "${top:-none}"
+    elif changes=$(git -C "$top" status --porcelain --untracked-files=all 2>/dev/null); then
+        changes=$(printf '%s' "$changes" | head -n 5 | tr '\n' ' ')
         if test -z "$changes"; then
             printf 'checkout\tclean\n'
         else
@@ -140,8 +142,8 @@ pub fn run(global: &Global, _args: &DoctorArgs) -> Result<i32> {
 /// Runs the doctor's worker checks before a proved build and returns the Rattle revision.
 ///
 /// A proved build needs `rattle_rev` set to the full commit hash of the checkout, and every
-/// check (x86-64 Linux with AVX2, RAM, Bazel, revision, a clean checkout whose top level is
-/// `rattle_root`) to pass. Failed checks are reported
+/// check (x86-64 Linux with AVX2, RAM, Bazel, revision, a clean checkout whose top level or
+/// `rattle` folder is `rattle_root`) to pass. Failed checks are reported
 /// as [`WorkerUnavailable`].
 pub(crate) fn preflight(config: &WorkerConfig) -> Result<String> {
     let pin = config.proof_pin()?;
@@ -294,11 +296,16 @@ fn worker_checks(
     ]
 }
 
-// The revision names the build inputs only for a clean checkout whose top level is
-// `rattle_root`: no modified or untracked file except `user.bazelrc`.
+// The revision names the checked-in build inputs only for a clean checkout: `rattle_root` is
+// its top level or, as in Rattle's repository, its `rattle` folder, and no file anywhere in
+// the checkout is modified or untracked. Ignored files, such as `build/rattle`, are not seen.
 fn checkout_check(checkout: &str) -> Check {
     match checkout {
-        "clean" => Check::new("Rattle checkout", true, "clean Git checkout at rattle_root"),
+        "clean" => Check::new(
+            "Rattle checkout",
+            true,
+            "clean Git checkout holding rattle_root",
+        ),
         "" => Check::new("Rattle checkout", false, "Rattle checkout unavailable"),
         detail => Check::new(
             "Rattle checkout",
@@ -356,66 +363,108 @@ mod tests {
         );
     }
 
+    fn git(top: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .arg("-C")
+            .arg(top)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    fn checkout(root: &Path) -> (bool, String) {
+        let mut config = WorkerConfig::new(WorkerKind::Local);
+        config.rattle_root = Some(root.to_owned());
+        let probe = capture(
+            Command::new("bash").args(["-c", &probe_script(&config)]),
+            Duration::from_secs(20),
+            None,
+        );
+        let checks = worker_checks(probe, &config, "local worker");
+        let check = checks
+            .into_iter()
+            .find(|check| check.name == "Rattle checkout")
+            .unwrap();
+        (check.ok, check.detail)
+    }
+
+    // Rattle's repository: the module is `rattle/`, beside the `antt/` and `x86-model/` it reads.
     #[test]
-    fn the_rattle_checkout_must_be_clean_and_rooted_at_rattle_root() {
+    fn the_rattle_folder_of_a_clean_checkout_is_accepted() {
+        let temp = tempfile::tempdir().unwrap();
+        let top = temp.path().canonicalize().unwrap().join("checkout");
+        let root = top.join("rattle");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(top.join("antt/lib")).unwrap();
+        fs::create_dir_all(top.join("x86-model")).unwrap();
+        git(&top, &["init", "-q"]);
+        fs::write(root.join("MODULE.bazel"), "module(name = 'rattle')\n").unwrap();
+        fs::write(root.join(".gitignore"), "/build\n/user.bazelrc\n").unwrap();
+        fs::write(top.join("antt/lib/Prelude.antt"), "-- logic\n").unwrap();
+        fs::write(top.join("x86-model/model.txt"), "model\n").unwrap();
+        git(&top, &["add", "."]);
+        git(&top, &["commit", "-q", "-m", "init"]);
+        assert!(checkout(&root).0, "{}", checkout(&root).1);
+        // Ignored files are the worker's own: its compiler and its options.
+        fs::create_dir(root.join("build")).unwrap();
+        fs::write(root.join("build/rattle"), "compiler").unwrap();
+        fs::write(root.join("user.bazelrc"), "build --jobs=4\n").unwrap();
+        assert!(checkout(&root).0, "{}", checkout(&root).1);
+
+        // The top level holds no module, so it is not a Rattle root.
+        let (ok, detail) = checkout(&top);
+        assert!(!ok && detail.contains("unavailable"), "{detail}");
+
+        // A change outside the module still changes what the build reads.
+        fs::write(top.join("antt/lib/Prelude.antt"), "-- edited\n").unwrap();
+        let (ok, detail) = checkout(&root);
+        assert!(
+            !ok && detail.contains("M antt/lib/Prelude.antt"),
+            "{detail}"
+        );
+        git(&top, &["checkout", "-q", "--", "antt/lib/Prelude.antt"]);
+        fs::write(top.join("x86-model/extra.txt"), "new\n").unwrap();
+        let (ok, detail) = checkout(&root);
+        assert!(!ok && detail.contains("?? x86-model/extra.txt"), "{detail}");
+        fs::remove_file(top.join("x86-model/extra.txt")).unwrap();
+
+        // Any other folder below the top level is refused.
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/MODULE.bazel"), "").unwrap();
+        let (ok, detail) = checkout(&root.join("nested"));
+        assert!(!ok && detail.contains("neither the top"), "{detail}");
+    }
+
+    #[test]
+    fn a_module_at_the_top_level_must_be_clean() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap().join("rattle");
         fs::create_dir(&root).unwrap();
-        let git = |args: &[&str]| {
-            let status = Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=test",
-                    "-c",
-                    "user.email=test@example.invalid",
-                ])
-                .arg("-C")
-                .arg(&root)
-                .args(args)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        };
-        git(&["init", "-q"]);
+        git(&root, &["init", "-q"]);
         fs::write(root.join("MODULE.bazel"), "module(name = 'rattle')\n").unwrap();
-        git(&["add", "MODULE.bazel"]);
-        git(&["commit", "-q", "-m", "init"]);
-        let checkout = |root: &Path| {
-            let mut config = WorkerConfig::new(WorkerKind::Local);
-            config.rattle_root = Some(root.to_owned());
-            let probe = capture(
-                Command::new("bash").args(["-c", &probe_script(&config)]),
-                Duration::from_secs(20),
-                None,
-            );
-            let checks = worker_checks(probe, &config, "local worker");
-            let check = checks
-                .into_iter()
-                .find(|check| check.name == "Rattle checkout")
-                .unwrap();
-            (check.ok, check.detail)
-        };
-        assert!(checkout(&root).0, "{}", checkout(&root).1);
-        fs::write(root.join("user.bazelrc"), "build --jobs=4\n").unwrap();
+        git(&root, &["add", "MODULE.bazel"]);
+        git(&root, &["commit", "-q", "-m", "init"]);
         assert!(checkout(&root).0, "{}", checkout(&root).1);
 
         fs::write(root.join("MODULE.bazel"), "module(name = 'other')\n").unwrap();
         let (ok, detail) = checkout(&root);
         assert!(!ok && detail.contains("M MODULE.bazel"), "{detail}");
-        git(&["checkout", "-q", "--", "MODULE.bazel"]);
+        git(&root, &["checkout", "-q", "--", "MODULE.bazel"]);
 
-        fs::create_dir(root.join("nested")).unwrap();
-        fs::write(root.join("nested/MODULE.bazel"), "").unwrap();
+        // An untracked `user.bazelrc` is a change like any other; Rattle's own checkout
+        // ignores it.
+        fs::write(root.join("user.bazelrc"), "build --jobs=4\n").unwrap();
         let (ok, detail) = checkout(&root);
-        assert!(!ok && detail.contains("?? nested/MODULE.bazel"), "{detail}");
-        // A module below the top level reports its parent's HEAD, so it is refused.
-        let (ok, detail) = checkout(&root.join("nested"));
-        assert!(
-            !ok && detail.contains("not the top of a Git checkout"),
-            "{detail}"
-        );
+        assert!(!ok && detail.contains("?? user.bazelrc"), "{detail}");
     }
 
     #[test]

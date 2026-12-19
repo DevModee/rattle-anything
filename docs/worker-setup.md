@@ -6,7 +6,7 @@ Proofs need a real Rattle build. Without one, only the fake toolchain is availab
 
 - x86-64 Linux with AVX2.
 - 16 GiB RAM to run builds; 32 GiB and roughly 4-6 hours to bootstrap Rattle. See [Rattle's README](https://github.com/anthropics/rattle/blob/main/rattle/README.md) for the authoritative requirements.
-- A checkout of Rattle on the worker; `rattle_root` is the folder containing Rattle's `MODULE.bazel` and must be the top level of a Git checkout. A proved build needs that checkout clean: `git status --porcelain --untracked-files=all` must print nothing except `user.bazelrc`, so the pinned revision names every build input.
+- A checkout of Rattle on the worker. `rattle_root` is the folder containing Rattle's `MODULE.bazel`: in Rattle's repository that is its `rattle` folder (for example `/home/rattle/rattle/rattle`), which reads `antt` and `x86-model` beside it. `rattle_root` must be the top level of a Git checkout or that `rattle` folder. A proved build needs the whole checkout clean: `git status --porcelain --untracked-files=all`, run at its top level, must print nothing, so the pinned revision names every checked-in build input. Ignored files, such as the bootstrapped `build/rattle` and `user.bazelrc`, are not covered by the revision.
 
 ## Safety
 
@@ -66,4 +66,4 @@ workdir = "/home/build/work"
 rattle-anything doctor
 ```
 
-`doctor` names the worker, how it was selected and the file that defined it, then checks local tools and the worker: reachability, AVX2, RAM, bazel, the Rattle revision against `rattle_rev`, and a clean checkout whose top level is `rattle_root`. A failed check exits 3; a missing or abbreviated `rattle_rev` exits 2.
+`doctor` names the worker, how it was selected and the file that defined it, then checks local tools and the worker: reachability, AVX2, RAM, bazel, the Rattle revision against `rattle_rev`, and a clean checkout whose top level, or its `rattle` folder, is `rattle_root`. A failed check exits 3; a missing or abbreviated `rattle_rev` exits 2.
