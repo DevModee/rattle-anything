@@ -968,16 +968,28 @@ mod tests {
 
     #[test]
     fn a_build_with_nothing_to_prove_is_built_and_a_failed_fake_build_is_simulated() {
-        let temp = prepared_example(
-            "max",
-            vec![Clause::candidate(
-                "max_x_y",
-                ClauseKind::Ensures,
-                "result ≡ max x y",
-                256,
-            )],
+        // A project that never had a contract: no contracts.toml and no clause in the port.
+        let temp = tempfile::tempdir().unwrap();
+        copy_dir_all(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/max"),
+            temp.path(),
         );
-        fs::remove_file(temp.path().join(CONTRACTS_FILE)).unwrap();
+        let global = Global {
+            dir: Some(temp.path().to_path_buf()),
+            worker: None,
+            json: false,
+        };
+        assert_eq!(
+            scaffold::run(&global, &ScaffoldArgs { force: false }).unwrap(),
+            EXIT_PASS
+        );
+        assert!(!temp.path().join(CONTRACTS_FILE).exists());
+        let port =
+            fs::read_to_string(temp.path().join(WORKSPACE_DIR).join(scaffold::PORT_LIB)).unwrap();
+        assert!(
+            !port.contains("requires") && !port.contains("ensures"),
+            "{port}"
+        );
         let mock = |success: bool| MockToolchain {
             seen_modes: Arc::new(Mutex::new(Vec::new())),
             response: BuildReportTemplate {

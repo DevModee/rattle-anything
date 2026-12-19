@@ -1011,11 +1011,20 @@ done"#;
 
     #[test]
     fn drain_keeps_only_the_first_bytes() {
-        let output = drain(io::repeat(b'x').take(10_000), 100)
-            .recv()
-            .unwrap()
-            .unwrap();
-        assert_eq!(output, vec![b'x'; 100]);
+        // Distinct head and tail, so keeping the last bytes instead would fail.
+        let stream = io::repeat(b'h')
+            .take(100)
+            .chain(io::repeat(b't').take(10_000));
+        let output = drain(stream, 100).recv().unwrap().unwrap();
+        assert_eq!(output, vec![b'h'; 100]);
+        let output = drain(
+            io::repeat(b'h').take(60).chain(io::repeat(b't').take(80)),
+            100,
+        )
+        .recv()
+        .unwrap()
+        .unwrap();
+        assert_eq!(output, [vec![b'h'; 60], vec![b't'; 40]].concat());
     }
 
     #[cfg(unix)]
