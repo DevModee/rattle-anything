@@ -179,6 +179,9 @@ write_files:
               [[ $RATTLE_COMPILER_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "RATTLE_COMPILER_SHA256 must be 64 lowercase hex digits."
           fi
           [[ $SWAP_GB =~ ^[0-9]+$ ]] || die "SWAP_GB must be a whole number."
+          [[ $RESTORE_WAIT_S =~ ^[0-9]+$ ]] || die "RESTORE_WAIT_S must be a whole number of seconds."
+          [ -z "$RATTLE_COMPILER_URL" ] || [[ $RATTLE_COMPILER_URL == https://* ]] ||
+              die "RATTLE_COMPILER_URL must be an https URL."
       }
 
       preflight() {
@@ -220,12 +223,17 @@ write_files:
           say "added a ${SWAP_GB} GiB swapfile"
       }
 
+      # sha_of FILE: prints FILE's sha256.
+      sha_of() {
+          sha256sum < "$1" | cut -d ' ' -f 1
+      }
+
       # fetch URL SHA256 FILE: downloads URL into FILE only if its sha256 is SHA256.
       fetch() {
           local tmp
           tmp=$(mktemp)
           curl --proto '=https' --tlsv1.2 -fsSL --retry 5 -o "$tmp" "$1"
-          if ! echo "$2  $tmp" | sha256sum --check --status; then
+          if [ "$(sha_of "$tmp")" != "$2" ]; then
               rm -f "$tmp"
               die "$1 does not have the pinned sha256 $2."
           fi
@@ -234,7 +242,7 @@ write_files:
       }
 
       install_bazelisk() {
-          if [ -x /usr/local/bin/bazel ] && echo "$BAZELISK_SHA256  /usr/local/bin/bazel" | sha256sum --check --status; then
+          if [ -x /usr/local/bin/bazel ] && [ "$(sha_of /usr/local/bin/bazel)" = "$BAZELISK_SHA256" ]; then
               say "Bazelisk $BAZELISK_VERSION already installed"
               return
           fi
@@ -356,7 +364,7 @@ write_files:
       }
 
       compiler_sha() {
-          sha256sum "$rattle_root/build/rattle" | cut -d ' ' -f 1
+          sha_of "$rattle_root/build/rattle"
       }
 
       # The compiler from an earlier run of this script, if it is still there unchanged.
@@ -377,16 +385,17 @@ write_files:
       restore() {
           local saved=$home/restore/rattle deadline
           if [ -n "$RATTLE_COMPILER_URL" ]; then
-              curl --proto '=https' --tlsv1.2 -fsSL --retry 5 -o "$saved.part" "$RATTLE_COMPILER_URL"
-              mv "$saved.part" "$saved"
+              # A download is checked once: another file fails now, not after RESTORE_WAIT_S.
+              fetch "$RATTLE_COMPILER_URL" "$RATTLE_COMPILER_SHA256" "$saved"
+          else
+              deadline=$(($(date +%s) + RESTORE_WAIT_S))
+              # A copy still arriving has another sha256, so this waits until the whole file is there.
+              until [ -f "$saved" ] && [ "$(sha_of "$saved")" = "$RATTLE_COMPILER_SHA256" ]; do
+                  [ "$(date +%s)" -lt "$deadline" ] || die "No compiler with sha256 $RATTLE_COMPILER_SHA256 at $saved after $RESTORE_WAIT_S s."
+                  say "waiting for $saved with sha256 $RATTLE_COMPILER_SHA256"
+                  sleep 30
+              done
           fi
-          deadline=$(($(date +%s) + RESTORE_WAIT_S))
-          # A copy still arriving has another sha256, so this waits until the whole file is there.
-          until [ -f "$saved" ] && echo "$RATTLE_COMPILER_SHA256  $saved" | sha256sum --check --status; do
-              [ "$(date +%s)" -lt "$deadline" ] || die "No compiler with sha256 $RATTLE_COMPILER_SHA256 at $saved after $RESTORE_WAIT_S s."
-              say "waiting for $saved with sha256 $RATTLE_COMPILER_SHA256"
-              sleep 30
-          done
           install -D -m 755 "$saved" "$rattle_root/build/rattle"
           [ "$(compiler_sha)" = "$RATTLE_COMPILER_SHA256" ] || die "The installed compiler has another sha256."
           compiler_sha > "$compiler_file"

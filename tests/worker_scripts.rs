@@ -338,3 +338,82 @@ fn a_failed_system_part_points_at_cloud_inits_log() {
         "{failed}"
     );
 }
+
+#[test]
+fn a_downloaded_compiler_with_another_sha256_fails_at_once() {
+    if Command::new("sha256sum").arg("--version").output().is_err() {
+        eprintln!("skipped: no sha256sum");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("restore")).unwrap();
+    let script = repo().join("scripts/worker/bootstrap-rattle.sh");
+    let begin = std::time::Instant::now();
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(
+            r#". "$BOOTSTRAP"
+curl() {
+    while [ $# -gt 0 ]; do
+        if [ "$1" = -o ]; then printf 'not the compiler' > "$2"; fi
+        shift
+    done
+}
+restore"#,
+        )
+        .env("BOOTSTRAP", &script)
+        .env("RATTLE_ENV_FILE", "/nonexistent/rattle-worker.env")
+        .env("HOME", temp.path())
+        .env("RATTLE_USER", "nobody-here")
+        .env("RATTLE_COMPILER_SHA256", "0".repeat(64))
+        .env("RATTLE_COMPILER_URL", "https://example.invalid/rattle")
+        .env("RESTORE_WAIT_S", "45");
+    let output = command.output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        begin.elapsed() < std::time::Duration::from_secs(20),
+        "waited {:?}",
+        begin.elapsed()
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("does not have the pinned sha256"),
+        "{stderr}"
+    );
+    assert!(!temp.path().join("restore/rattle").exists());
+}
+
+#[test]
+fn settings_are_checked_before_anything_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = repo().join("scripts/worker/bootstrap-rattle.sh");
+    for (key, value, message) in [
+        (
+            "RESTORE_WAIT_S",
+            "2h",
+            "RESTORE_WAIT_S must be a whole number",
+        ),
+        ("SWAP_GB", "-1", "SWAP_GB must be a whole number"),
+        ("RATTLE_REV", "3237c14", "RATTLE_REV must be a full"),
+        (
+            "RATTLE_COMPILER_URL",
+            "http://example.invalid/rattle",
+            "must be an https URL",
+        ),
+    ] {
+        let mut command = Command::new("bash");
+        command
+            .arg("-c")
+            .arg(". \"$BOOTSTRAP\"\ncheck_settings")
+            .env("BOOTSTRAP", &script)
+            .env("RATTLE_ENV_FILE", "/nonexistent/rattle-worker.env")
+            .env("HOME", temp.path())
+            .env("RATTLE_USER", "nobody-here")
+            .env(key, value);
+        let output = command.output().unwrap();
+        assert!(!output.status.success(), "{key}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{key}: {stderr}");
+    }
+}
