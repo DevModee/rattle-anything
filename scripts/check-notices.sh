@@ -18,26 +18,30 @@ if not rows:
 listed = Counter(rows)
 headers = Counter()
 errors = []
-comment = re.compile(r'^\s*(?://+|/\*+|\*|#|<!--|--)\s*(.*?)\s*(?:\*/|-->)?\s*$')
 markers = re.compile(r'Apache|SPDX|Anthropic|Copyright', re.I)
-adapted = re.compile(r'Adapted from rust-anything\s+(src/\S+)\s+\(MIT, Copyright \(c\) 2026 Erkam Yaman\)\. See THIRD_PARTY_NOTICES\.md\.', re.I)
+licence_key = re.compile(r'^\s*license\s*:', re.I)
+adapted = re.compile(r'// Adapted from rust-anything\s+(src/\S+)\s+\(MIT, Copyright \(c\) 2026 Erkam Yaman\)\. See THIRD_PARTY_NOTICES\.md\.')
+allowed = {
+    ('src/scaffold.rs', '            for marker in ["Anthropic", "SPDX", "Copyright", "Apache"] {'),
+    ('skills/rattle-anything/SKILL.md', 'Unofficial; not affiliated with or endorsed by Anthropic. This skill drives the `rattle-anything` CLI. For writing Rattle itself, use Rattle\'s own skills: https://github.com/anthropics/rattle/tree/main/skills. Nothing is copied from them here.'),
+}
 for folder in ('src', 'templates', 'examples', 'skills'):
     for path in Path(folder).rglob('*'):
         if not path.is_file():
             continue
+        name = path.as_posix()
         for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
-            item = comment.match(line)
-            if not item:
+            if folder == 'skills' and licence_key.match(line):
+                errors.append(f'{path}:{number}: licence frontmatter in skills')
+            if (name, line) in allowed:
                 continue
-            content = item.group(1)
-            header = adapted.fullmatch(content)
-            if 'adapted from' in content.lower():
-                if folder != 'src' or not header:
-                    errors.append(f'{path}:{number}: unrecognized adapted header')
-                else:
-                    headers[(path.as_posix(), header.group(1))] += 1
-            if markers.search(content) and not header:
-                errors.append(f'{path}:{number}: unlisted attribution header')
+            header = adapted.fullmatch(line) if folder == 'src' else None
+            if header:
+                headers[(name, header.group(1))] += 1
+            elif 'adapted from' in line.lower():
+                errors.append(f'{path}:{number}: unrecognized adapted header')
+            elif markers.search(line):
+                errors.append(f'{path}:{number}: unlisted attribution marker')
 if headers != listed:
     errors.append(f'adapted headers and notice rows differ: headers={dict(headers)}, rows={dict(listed)}')
 if any(count != 1 for count in listed.values()) or any(count != 1 for count in headers.values()):

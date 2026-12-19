@@ -132,9 +132,21 @@ fn notice_audit_rejects_unlisted_headers() {
     for header in [
         "// Adapted from an unlisted source\n",
         "// SPDX-License-Identifier: Apache-2.0\n",
+        "/*\n   Copyright 2026 Anthropic PBC\n   SPDX-License-Identifier: Apache-2.0\n*/\n",
+        "pub fn a() {} // Adapted from rattle compiler/x.rs, Copyright 2026 Anthropic PBC, Apache-2.0\n",
     ] {
         fs::write(&planted, header).unwrap();
         let result = check_notices(temp.path());
         assert!(!result.status.success(), "accepted {header:?}");
     }
+    fs::remove_file(&planted).unwrap();
+    let copied = temp.path().join("skills/rattle/SKILL.md");
+    fs::create_dir_all(copied.parent().unwrap()).unwrap();
+    fs::write(
+        &copied,
+        "---\nname: rattle\ndescription: Write Rattle code.\nlicense: Apache-2.0\n---\n\n# Rattle\n",
+    )
+    .unwrap();
+    let result = check_notices(temp.path());
+    assert!(!result.status.success(), "accepted a copied skill");
 }
