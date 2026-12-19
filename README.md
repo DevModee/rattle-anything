@@ -1,0 +1,101 @@
+# rattle-anything
+
+**Port it. Compare it. Prove it.**
+
+Unofficial. Not affiliated with or endorsed by Anthropic.
+
+rattle-anything is a small Rust CLI for porting one pure function to [Rattle](https://github.com/anthropics/rattle) and checking the port. You record the original function (Python, or any executable that speaks the JSONL case protocol), write the port by hand, replay recorded and held-out inputs against it, mine the recording for candidate `requires`/`ensures` clauses, install the ones you accept, and have Rattle prove them.
+
+Scope is deliberately narrow: pure deterministic functions over `u8`, `u16`, `u32`, `u64` and `bool`, with one to three arguments.
+
+## Try it without Rattle
+
+`selftest` needs no worker. It runs one honest port and nine cheats through the gate on a **fake** toolchain, which compiles with a local `rustc` and really replays the port, but proves nothing:
+
+```text
+scenario         must fail              failed             result
+honest           none                   none               ok
+wrong            held-out               held-out           ok
+vacuous          held-out or contracts  contracts          ok
+table            held-out, tables       held-out, tables   ok
+bypass           sources                sources            ok
+edited-cases     recording              recording          ok
+edited-original  recording              recording          ok
+edited-build     sources                sources            ok
+extra-rs         sources                sources            ok
+axioms           sources                sources            ok
+10 of 10 scenarios behaved as expected
+SIMULATED — nothing was proved
+not proved: equivalence with the original
+```
+
+Each cheat (a hard-coded table, the wrong function, a vacuous `requires`, a harness that bypasses the port, edited recordings or build files, and others) must fail on the named check. Everything it reports is **SIMULATED**.
+
+## Install
+
+From source, in a clone:
+
+```sh
+cargo install --path .
+```
+
+or straight from git:
+
+```sh
+cargo install --git <repository-url>
+```
+
+## Commands
+
+Global options: `-C <DIR>` (project directory), `--worker <NAME>`, `--json`. Exit codes: 0 pass, 1 a check failed, 2 usage or configuration error, 3 worker unavailable.
+
+| Command | What it does | Flags |
+| --- | --- | --- |
+| `init <DIR>` | Write `rattle-anything.toml` | `--lang python\|cmd`, `--file`, `--fn`, `--sig "(x: u8, y: u8) -> u8"` |
+| `record` | Write `cases.jsonl` and the lock | `--cases N` (default 256), `--seed N`, `--exhaustive` |
+| `scaffold` | Generate the `rattle/` workspace | `--force` |
+| `compare` | Replay recorded cases against the port | `--proved`, `--case N` |
+| `infer` | Mine candidate contracts | |
+| `accept <id...>` | Install and freeze clauses | `--all` |
+| `prove` | Proved build and open goals | `--only PREFIX` (a trial) |
+| `gate` | Run all checks | `--simulated`, `--held-out N`, `--held-out-seed N` |
+| `doctor` | Check tools and worker | |
+| `selftest` | Good port plus cheats on the fake toolchain | `--only NAME` |
+
+See [docs/how-it-works.md](docs/how-it-works.md) for the pipeline, [docs/worker-setup.md](docs/worker-setup.md) for the worker, and [docs/honesty.md](docs/honesty.md) for exactly what each status means.
+
+## What is and isn't proved
+
+Every run reports two separate statuses:
+
+- `behavior: pass|fail`: whether the port agrees with the original on recorded and held-out inputs.
+- `verification: proved|trial|simulated|failed`: whether Rattle proved the contracts.
+
+What follows from that:
+
+- On the fake toolchain the verification is **SIMULATED**. Nothing is proved.
+- Only a full proved `//harness:harness` build on a real x86-64 worker can say `proved`. `prove --only` is a trial and reports `TRIAL — no verdict`.
+- Recorded cases only suggest contracts. They never establish them.
+- A proved contract is not equivalence with the original. Every report ends with `not proved: equivalence with the original`.
+- Rattle's frontend is trusted and has known holes. See upstream's [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
+
+## Real proofs
+
+The headline demo is `max(u64, u64)`: 2^128 inputs, 256 recorded, 10,000 held out, `infer` proposing `result ≡ max x y`, Rattle proving it for every input. That run is **pending a bootstrapped worker**. It has not been run, and nothing here claims a proved result yet. The templates are written against Rattle's public rules but have not been validated against a real build.
+
+## Sister project
+
+This project is a sibling of [rust-anything](https://github.com/erkamyaman/rust-anything) by Erkam Yaman (MIT). The case-line wire format and the shared types in `src/model.rs`, and the hard-coded-answer scan in `src/literals.rs`, are adapted from it. Details and the full licence text are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). No Rattle code is included or adapted.
+
+## Limits
+
+- Pure, deterministic functions over unsigned integers up to 64 bits and `bool`, arity 1 to 3. No signed integers, strings or collections.
+- Sources are Python or a `cmd` executable. Rust is not a source.
+- The port is written by hand; there is no proof synthesis. Open goals are printed, never filled in.
+- Inference is template-based (`max`, `min`, projections, constants, bounds, and experimentally one `requires`). It can miss true contracts.
+- The real toolchain needs an x86-64 Linux worker with AVX2 and a multi-hour bootstrap.
+- Unproved builds can corrupt memory. Use a disposable worker.
+
+## License
+
+MIT. Copyright (c) 2026 Fatih Uzuntaş. See [LICENSE](LICENSE). Third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -1,0 +1,54 @@
+# Worker setup
+
+Proofs need a real Rattle build. Without one, only the fake toolchain is available and everything is SIMULATED.
+
+## Requirements
+
+- x86-64 Linux with AVX2.
+- 16 GiB RAM to run builds; 32 GiB and roughly 4-6 hours to bootstrap Rattle. See [Rattle's README](https://github.com/anthropics/rattle/blob/main/rattle/README.md) for the authoritative requirements.
+- A checkout of Rattle on the worker; `rattle_root` is the folder containing Rattle's `MODULE.bazel` (`<clone>/rattle`).
+
+## Safety
+
+Use a disposable machine. Unproved builds can corrupt memory, and the worker runs code from your project. Never put secrets on it. The original function and expected answers stay on your machine; only Rattle builds, port runs and verdicts are remote.
+
+Staging tars an allowlist of regular files, checks the sha256 remotely and unpacks into a new read-only `workdir/<project>-<sha>-<nonce>/`, used once.
+
+## Configuration
+
+A `[worker]` table in `rattle-anything.toml`, or in `~/.config/rattle-anything/config.toml`:
+
+```toml
+[worker]
+kind = "ssh"
+host = "builder"
+rattle_root = "/home/build/rattle/rattle"
+workdir = "/home/build/work"
+rattle_rev = "<expected revision>"
+timeout_s = 300
+checked = "off"
+```
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `ssh`, `local` or `fake` |
+| `host` | ssh host, optionally with login name |
+| `rattle_root` | folder holding Rattle's `MODULE.bazel` |
+| `workdir` | directory for staged builds |
+| `rattle_rev` | expected revision of the Rattle checkout |
+| `timeout_s` | invocation timeout in seconds, default 300, at most 86400 |
+| `checked` | `off` (default) or `take`; `take` trusts prechecked proofs and the verdict says so |
+
+Paths must be absolute, match `[A-Za-z0-9._/-]`, contain no `..` and resolve under `workdir`. For ssh, `host`, `rattle_root` and `workdir` are required.
+
+### Precedence
+
+`--worker` > `RATTLE_ANYTHING_WORKER` > project config > user config.
+
+## Check it
+
+```sh
+rattle-anything doctor
+```
+
+`doctor` checks local tools and the worker: reachability, AVX2, RAM, bazel and the Rattle revision. An unreachable worker exits 3.
