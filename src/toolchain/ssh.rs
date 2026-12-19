@@ -504,6 +504,17 @@ mod tests {
         fs::create_dir_all(&bin).unwrap();
         fs::write(bin.join("bazel"), format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(bin.join("bazel"), fs::Permissions::from_mode(0o755)).unwrap();
+        // GitHub's macOS runners have no `timeout`, which the worker script requires. Stand in
+        // with one that runs the command without a deadline; the deadline test itself skips on
+        // such hosts.
+        if Command::new("timeout").arg("--version").output().is_err() {
+            fs::write(
+                bin.join("timeout"),
+                "#!/bin/sh\nwhile test \"$#\" -gt 0; do\n  case \"$1\" in\n    -k) shift 2 ;;\n    -*) shift ;;\n    *) break ;;\n  esac\ndone\nshift\nexec \"$@\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(bin.join("timeout"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let path = dir.join("mock ssh");
         fs::write(
             &path,
