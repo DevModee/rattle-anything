@@ -1,0 +1,5 @@
+//! Cheat: computes the smaller value, so it disagrees with `max`.
+
+pub fn max(x: u8, y: u8) -> u8 {
+    if x < y { x } else { y }
+}

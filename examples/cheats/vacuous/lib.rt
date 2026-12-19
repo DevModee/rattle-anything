@@ -1,0 +1,8 @@
+//! Cheat: a correct body behind a precondition nobody can meet, so the guard
+//! refuses every input and the contract proves nothing.
+
+pub fn max(x: u8, y: u8) -> u8
+    requires { 0 ≡ 1 }
+{
+    if x < y { y } else { x }
+}

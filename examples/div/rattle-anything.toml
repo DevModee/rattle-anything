@@ -1,0 +1,4 @@
+lang = "python"
+file = "original/div.py"
+fn = "div"
+sig = "(x: u8, y: u8) -> u8"

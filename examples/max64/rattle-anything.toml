@@ -1,0 +1,4 @@
+lang = "python"
+file = "original/max64.py"
+fn = "max64"
+sig = "(x: u64, y: u64) -> u64"

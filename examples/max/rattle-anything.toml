@@ -1,0 +1,4 @@
+lang = "python"
+file = "original/max.py"
+fn = "max"
+sig = "(x: u8, y: u8) -> u8"

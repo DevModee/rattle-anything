@@ -1,0 +1,6 @@
+//! Port of the Python `div`: floor division of unsigned bytes.
+//! A zero divisor panics, which the original reports as ZeroDivisionError.
+
+pub fn div(x: u8, y: u8) -> u8 {
+    x / y
+}

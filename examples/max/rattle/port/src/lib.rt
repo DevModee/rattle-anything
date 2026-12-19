@@ -1,0 +1,5 @@
+//! Port of the Python `max` over two unsigned bytes.
+
+pub fn max(x: u8, y: u8) -> u8 {
+    if x < y { y } else { x }
+}
