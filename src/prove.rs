@@ -1193,7 +1193,7 @@ mod tests {
         let manifest_path = temp.path().join(crate::manifest::MANIFEST_FILE);
         let mut manifest_text = fs::read_to_string(&manifest_path).unwrap();
         manifest_text.push_str(
-            "\n[workers.unavailable]\nkind = \"local\"\nrattle_root = \"/nonexistent/rattle-root\"\nchecked = \"take\"\n",
+            "\n[workers.unavailable]\nkind = \"local\"\nrattle_root = \"/nonexistent/rattle-root\"\nchecked = \"take\"\nrattle_rev = \"0123456789abcdef0123456789abcdef01234567\"\n",
         );
         fs::write(&manifest_path, manifest_text).unwrap();
 
