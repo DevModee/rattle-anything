@@ -296,6 +296,21 @@ impl WorkerConfig {
         );
         Ok(())
     }
+
+    /// The `rattle_rev` a proved build is pinned to: a full 40- or 64-digit hexadecimal
+    /// commit hash, compared with the checkout's revision ignoring case.
+    ///
+    /// Every command checks it before staging a proved build and exits 2 when it fails.
+    pub fn proof_pin(&self) -> Result<&str> {
+        let pin = self.rattle_rev.as_deref().context(
+            "a proved build needs rattle_rev, the full commit hash of the Rattle checkout",
+        )?;
+        ensure!(
+            matches!(pin.len(), 40 | 64) && pin.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "a proved build needs rattle_rev as a full 40- or 64-digit commit hash, got {pin:?}"
+        );
+        Ok(pin)
+    }
 }
 
 #[derive(Default, Deserialize)]

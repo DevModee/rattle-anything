@@ -173,6 +173,10 @@ fn run_to(global: &Global, args: &GateArgs, output: &mut impl Write) -> Result<i
         Manifest::load(dir)?;
         let worker = manifest::load_worker(dir, global.worker.as_deref())?;
         let toolchain = toolchain::for_worker(&worker.config)?;
+        // A proved build's pin is configuration: checked before anything is staged.
+        if !args.simulated && worker.config.kind != WorkerKind::Fake {
+            worker.config.proof_pin()?;
+        }
         anyhow::Ok((worker, toolchain))
     })();
     let (worker, toolchain) = match setup {

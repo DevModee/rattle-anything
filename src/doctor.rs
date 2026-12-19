@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail};
 use serde::Serialize;
 
 use crate::cli::{DoctorArgs, EXIT_PASS, EXIT_USAGE, EXIT_WORKER, Global};
@@ -110,6 +110,10 @@ pub fn run(global: &Global, _args: &DoctorArgs) -> Result<i32> {
     }
     Ok(if checks.iter().all(|check| check.ok) {
         EXIT_PASS
+    } else if config.kind != WorkerKind::Fake && config.proof_pin().is_err() {
+        // A missing or short pin is a configuration error, as in `gate`, `prove` and
+        // `compare --proved`.
+        EXIT_USAGE
     } else {
         EXIT_WORKER
     })
@@ -121,14 +125,7 @@ pub fn run(global: &Global, _args: &DoctorArgs) -> Result<i32> {
 /// check (x86-64 Linux with AVX2, RAM, Bazel, revision) to pass. Failed checks are reported
 /// as [`WorkerUnavailable`].
 pub(crate) fn preflight(config: &WorkerConfig) -> Result<String> {
-    let pin = config
-        .rattle_rev
-        .as_deref()
-        .context("a proved build needs rattle_rev, the full commit hash of the Rattle checkout")?;
-    ensure!(
-        matches!(pin.len(), 40 | 64) && pin.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "a proved build needs rattle_rev as a full 40- or 64-digit commit hash, got {pin:?}"
-    );
+    let pin = config.proof_pin()?;
     let timeout = Duration::from_secs(config.timeout_s);
     let probe = match config.kind {
         WorkerKind::Local => capture(
@@ -225,20 +222,20 @@ fn worker_checks(
     let ram = field("ram").parse::<u64>().ok();
     let bazel = field("bazel");
     let revision = field("revision");
-    let expected = config.rattle_rev.as_deref();
+    // The same rule as `preflight`: a full pin, compared ignoring case.
+    let pin = config.proof_pin();
     let revision_ok = !revision.is_empty()
-        && expected.is_none_or(|pin| {
-            pin == revision
-                || (pin.len() >= 7
-                    && pin.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    && revision.starts_with(pin))
-        });
+        && pin
+            .as_ref()
+            .is_ok_and(|pin| revision.eq_ignore_ascii_case(pin));
     let revision_detail = if revision.is_empty() {
         "Rattle checkout or Git revision unavailable".to_owned()
-    } else if let Some(pin) = expected.filter(|_| !revision_ok) {
-        format!("expected {pin}, found {revision}")
     } else {
-        revision.to_owned()
+        match &pin {
+            Err(error) => format!("{error:#}; the checkout is at {revision}"),
+            Ok(pin) if !revision_ok => format!("expected {pin}, found {revision}"),
+            Ok(_) => revision.to_owned(),
+        }
     };
     vec![
         Check::new(reachability, true, "reachable"),
@@ -333,13 +330,13 @@ case "$W06_SSH_SCENARIO" in
   unreachable) echo 'connection refused' >&2; exit 255 ;;
   timeout) exec sleep 8 ;;
 esac
-avx2=yes ram=33554432 bazel='bazel 9.3.1' revision=abcdef123456
+avx2=yes ram=33554432 bazel='bazel 9.3.1' revision=ABCDEF1234567890ABCDEF1234567890ABCDEF12
 case "$W06_SSH_SCENARIO" in
   avx2) avx2=no ;;
   ram) ram=1024 ;;
   ram16) ram=16303000 ;;
   bazel) bazel= ;;
-  revision) revision=badf00d12345 ;;
+  revision) revision=badf00d1234567890abcdef1234567890abcdef1 ;;
 esac
 printf 'avx2\t%s\nram\t%s\nbazel\t%s\nrevision\t%s\n' "$avx2" "$ram" "$bazel" "$revision"
 "#,
@@ -354,7 +351,7 @@ kind = "ssh"
 host = "host"
 rattle_root = "/opt/rattle"
 workdir = "/srv/build"
-rattle_rev = "abcdef123456"
+rattle_rev = "abcdef1234567890abcdef1234567890abcdef12"
 timeout_s = 1
 "#,
         )
@@ -382,7 +379,7 @@ timeout_s = 1
                 "revision",
                 EXIT_WORKER,
                 "Rattle revision",
-                "expected abcdef123456",
+                "expected abcdef1234567890",
             ),
         ] {
             let output = Command::new(std::env::current_exe().unwrap())

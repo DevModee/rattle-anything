@@ -155,6 +155,15 @@ pub fn run(g: &Global, a: &ProveArgs) -> Result<i32> {
         }
     };
 
+    // A full proved build's pin is configuration: checked before anything is staged.
+    if a.only.is_none()
+        && resolved.config.kind != WorkerKind::Fake
+        && let Err(err) = resolved.config.proof_pin()
+    {
+        eprintln!("error: {err:#}");
+        return Ok(EXIT_USAGE);
+    }
+
     let worker_display = resolved.to_string();
     match prove_with_toolchain(&dir, resolved.config.kind, &worker_display, &*toolchain, a) {
         Ok((report, exit_code)) => {
@@ -1086,6 +1095,46 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(dispatch(&cli).unwrap(), EXIT_USAGE);
+    }
+
+    #[test]
+    fn a_missing_or_short_pin_exits_two_before_staging_in_every_command() {
+        let project = crate::selftest::Project::max().unwrap();
+        project.accept().unwrap();
+        let dir = project.path().to_str().unwrap();
+        // The Rattle root holds no module: staging would exit 3, so 2 means nothing was staged.
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let manifest =
+            fs::read_to_string(project.path().join(crate::manifest::MANIFEST_FILE)).unwrap();
+        for pin in ["", "rattle_rev = \"abcdef1\"\n", "rattle_rev = \"xyz\"\n"] {
+            fs::write(
+                project.path().join(crate::manifest::MANIFEST_FILE),
+                format!(
+                    "{manifest}\n[workers.box]\nkind = \"local\"\nrattle_root = \"{}\"\n{pin}",
+                    root.display()
+                ),
+            )
+            .unwrap();
+            for command in [
+                &["prove"][..],
+                &["gate", "--held-out", "4"],
+                &["compare", "--proved"],
+                &["doctor"],
+            ] {
+                let cli = Cli::try_parse_from(
+                    ["rattle-anything", "-C", dir, "--worker", "box"]
+                        .iter()
+                        .chain(command),
+                )
+                .unwrap();
+                assert_eq!(dispatch(&cli).unwrap(), EXIT_USAGE, "{pin:?} {command:?}");
+            }
+        }
+        // Unproved runs need no pin.
+        let cli = Cli::try_parse_from(["rattle-anything", "-C", dir, "--worker", "box", "compare"])
+            .unwrap();
+        assert_eq!(dispatch(&cli).unwrap(), EXIT_WORKER);
     }
 
     #[test]

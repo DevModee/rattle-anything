@@ -108,6 +108,10 @@ fn compare(global: &Global, args: &CompareArgs, output: &mut impl Write) -> Resu
 
     let worker = manifest::load_worker(dir, global.worker.as_deref())?;
     let toolchain = toolchain::for_worker(&worker.config)?;
+    // A proved build's pin is configuration: checked before anything is staged.
+    if args.proved && worker.config.kind != WorkerKind::Fake {
+        worker.config.proof_pin()?;
+    }
     // The toolchain refuses `..` in workspace paths, so a relative `-C ../proj` is resolved first.
     let mut staged = dir
         .canonicalize()
