@@ -1,5 +1,6 @@
 //! Proved and trial builds, open-goal parsing, and verified clause promotion.
 
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -8,7 +9,7 @@ use serde::Serialize;
 
 use crate::cli::{EXIT_FAIL, EXIT_PASS, EXIT_USAGE, EXIT_WORKER, Global, ProveArgs};
 use crate::contract;
-use crate::manifest::{Checked, Manifest, WorkerKind, load_worker};
+use crate::manifest::{Checked, Manifest, WorkerKind, load_worker, sha256};
 use crate::model::{CONTRACTS_FILE, ClauseStatus, ContractSet, ProvedBuild};
 use crate::report::{NOT_PROVED, SIMULATED, TRIAL, Verification};
 use crate::scaffold::WORKSPACE_DIR;
@@ -192,6 +193,8 @@ pub fn prove_with_toolchain(
 
     // The toolchain refuses `..` in workspace paths, so a relative `-C ../proj` is resolved first.
     let workspace = dir.canonicalize()?.join(WORKSPACE_DIR);
+    // Clauses are marked proved only if the project still matches what was staged.
+    let staged_state = project_fingerprint(dir)?;
     let mut staged = toolchain.stage(&workspace)?;
     let build_report = staged.build(mode.clone())?;
 
@@ -214,6 +217,11 @@ pub fn prove_with_toolchain(
                 .iter()
                 .any(|c| c.status() != ClauseStatus::Candidate);
             if has_installed {
+                ensure!(
+                    project_fingerprint(dir)? == staged_state,
+                    "{CONTRACTS_FILE} or {WORKSPACE_DIR}/ changed during the build; \
+                     nothing was marked proved, rerun `rattle-anything prove`"
+                );
                 contract::verify_frozen(dir)?;
                 let proved_build = ProvedBuild::real_worker(&build_report.build_id)?;
                 for clause in &mut contracts.clauses {
@@ -285,6 +293,48 @@ pub fn prove_with_toolchain(
     };
 
     Ok((report, exit_code))
+}
+
+/// Hash of `contracts.toml` and every file under the workspace, by path and content.
+fn project_fingerprint(dir: &Path) -> Result<String> {
+    fn walk(root: &Path, relative: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in fs::read_dir(root.join(relative))
+            .with_context(|| format!("reading {}", root.join(relative).display()))?
+        {
+            let entry = entry?;
+            let path = relative.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                walk(root, &path, files)?;
+            } else {
+                files.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    if dir.join(CONTRACTS_FILE).exists() {
+        files.push(PathBuf::from(CONTRACTS_FILE));
+    }
+    walk(dir, Path::new(WORKSPACE_DIR), &mut files)?;
+    files.sort();
+    let mut data = Vec::new();
+    for file in &files {
+        let path = dir.join(file);
+        let bytes = if path.is_symlink() {
+            fs::read_link(&path)?
+                .to_string_lossy()
+                .into_owned()
+                .into_bytes()
+        } else {
+            fs::read(&path).with_context(|| format!("reading {}", path.display()))?
+        };
+        data.extend_from_slice(file.to_string_lossy().as_bytes());
+        data.push(0);
+        data.extend_from_slice(sha256(&bytes).as_bytes());
+        data.push(b'\n');
+    }
+    Ok(sha256(&data))
 }
 
 fn validate_only_prefix(only: &str) -> Result<()> {
@@ -402,7 +452,6 @@ fn extract_goal_name(after_marker: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::sync::{Arc, Mutex};
 
     use crate::cli::{AcceptArgs, Cli, ScaffoldArgs, dispatch};
@@ -820,6 +869,79 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("do not match frozen"));
+        assert_eq!(
+            ContractSet::load(temp.path()).unwrap().clauses[0].status(),
+            ClauseStatus::Accepted
+        );
+    }
+
+    /// Edits a workspace file while the build runs, as a concurrent `accept` would.
+    struct EditingToolchain {
+        inner: MockToolchain,
+        file: PathBuf,
+    }
+
+    struct EditingStaged {
+        inner: Box<dyn Staged>,
+        file: PathBuf,
+    }
+
+    impl Toolchain for EditingToolchain {
+        fn stage(&self, workspace: &Path) -> Result<Box<dyn Staged>> {
+            Ok(Box::new(EditingStaged {
+                inner: self.inner.stage(workspace)?,
+                file: self.file.clone(),
+            }))
+        }
+    }
+
+    impl Staged for EditingStaged {
+        fn build(&mut self, mode: BuildMode) -> Result<BuildReport> {
+            fs::write(&self.file, "pub fn later() -> u8 { 0 }\n")?;
+            self.inner.build(mode)
+        }
+
+        fn run_cases(&self, lines: &[String], result: ScalarType) -> Result<Vec<PortOutcome>> {
+            self.inner.run_cases(lines, result)
+        }
+    }
+
+    #[test]
+    fn prove_refuses_to_mark_clauses_when_the_project_changed_during_the_build() {
+        let temp = prepared_example(
+            "max",
+            vec![Clause::candidate(
+                "max_x_y",
+                ClauseKind::Ensures,
+                "result ≡ max x y",
+                256,
+            )],
+        );
+        let toolchain = EditingToolchain {
+            inner: MockToolchain {
+                seen_modes: Arc::new(Mutex::new(Vec::new())),
+                response: BuildReportTemplate {
+                    success: true,
+                    log: String::new(),
+                    real_proved: true,
+                    build_id: "real-stage-7".into(),
+                    checked: Some(Checked::Off),
+                },
+            },
+            file: temp.path().join(WORKSPACE_DIR).join("port/src/later.rt"),
+        };
+        let err = prove_with_toolchain(
+            temp.path(),
+            WorkerKind::Local,
+            "worker: local (from --worker)",
+            &toolchain,
+            &ProveArgs { only: None },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("changed during the build"),
+            "{err:#}"
+        );
         assert_eq!(
             ContractSet::load(temp.path()).unwrap().clauses[0].status(),
             ClauseStatus::Accepted
