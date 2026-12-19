@@ -11,7 +11,9 @@ use crate::cli::{DoctorArgs, EXIT_PASS, EXIT_USAGE, EXIT_WORKER, Global};
 use crate::manifest::{WorkerConfig, WorkerKind, load_worker};
 use crate::toolchain::{capture, fake, ssh::Ssh, ssh::shell_quote};
 
-const MIN_RAM_KIB: u64 = 16 * 1024 * 1024;
+/// Lowest accepted `MemTotal`. The kernel reserves part of installed RAM, so a 16 GiB
+/// machine reports roughly 15.5 GiB; 15 GiB accepts it and still refuses an 8 GiB one.
+const MIN_RAM_KIB: u64 = 15 * 1024 * 1024;
 
 const WORKER_CHECKS: &str = r#"if test "$(uname -s)" = Linux && test "$(uname -m)" = x86_64 &&
    grep -Eq '^flags[[:space:]]*:.*[[:space:]]avx2([[:space:]]|$)' /proc/cpuinfo; then
@@ -198,7 +200,7 @@ fn worker_checks(
                 || "could not read total memory".to_owned(),
                 |ram| {
                     format!(
-                        "{:.1} GiB total, 16 GiB required",
+                        "{:.1} GiB total, 16 GiB required (at least 15 GiB visible)",
                         ram as f64 / (1024.0 * 1024.0)
                     )
                 },
@@ -254,6 +256,7 @@ avx2=yes ram=33554432 bazel='bazel 9.3.1' revision=abcdef123456
 case "$W06_SSH_SCENARIO" in
   avx2) avx2=no ;;
   ram) ram=1024 ;;
+  ram16) ram=16303000 ;;
   bazel) bazel= ;;
   revision) revision=badf00d12345 ;;
 esac
@@ -292,6 +295,7 @@ timeout_s = 1
                 "requires x86-64 Linux with AVX2",
             ),
             ("ram", EXIT_WORKER, "RAM", "16 GiB required"),
+            ("ram16", EXIT_PASS, "", ""),
             ("bazel", EXIT_WORKER, "bazel", "missing"),
             (
                 "revision",
