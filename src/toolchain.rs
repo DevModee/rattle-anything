@@ -193,6 +193,38 @@ impl BuildReport {
     }
 }
 
+/// Bazel's exit code when a target failed to build, a proof that does not check included.
+const BAZEL_BUILD_FAILED: i32 = 1;
+/// Lines of the build log kept in a worker failure's message.
+const FAILURE_LOG_LINES: usize = 20;
+
+// Only a failed target says something about the port. Bazel's other exit codes (2 a bad
+// command line, 8 interrupted, 33 out of memory, 34, 36 and 37 its environment or itself) and
+// a missing input, such as a `build/rattle` that the bootstrap has not installed, are the
+// worker's fault, so they must not demote proved clauses. `bazel run` exits with the trial's
+// own code, so a trial is judged by the missing input alone.
+fn worker_failure(mode: &BuildMode, status: ExitStatus, log: &str) -> Option<WorkerUnavailable> {
+    if status.success() {
+        return None;
+    }
+    let reason = if log.contains("missing input file") {
+        "a build input is missing on the worker".to_owned()
+    } else if matches!(mode, BuildMode::Trial { .. }) {
+        return None;
+    } else {
+        match status.code() {
+            Some(BAZEL_BUILD_FAILED) => return None,
+            Some(code) => format!("Bazel exited {code}, which is not a failed target"),
+            None => format!("Bazel was stopped ({status})"),
+        }
+    };
+    let lines: Vec<_> = log.lines().collect();
+    let tail = lines[lines.len().saturating_sub(FAILURE_LOG_LINES)..].join("\n");
+    Some(WorkerUnavailable(format!(
+        "{reason}; nothing about the port was decided:\n{tail}"
+    )))
+}
+
 // Keep the original lines and their indented context from Rattle's diagnostics.
 fn open_goals(log: &str) -> String {
     let mut goals = String::new();
@@ -327,6 +359,9 @@ impl Staged for LocalStage {
             .current_dir(self.stage.path.join("source"));
         let output = capture(&mut command, self.timeout, None)?;
         let mut report = BuildReport::new(&output, &mode, &self.stage.id, Some(checked), revision);
+        if let Some(failure) = worker_failure(&mode, output.status, &report.log) {
+            return Err(failure.into());
+        }
         let binary = mode.binary(&self.output);
         if let Some(binary) = &binary {
             report.require_binary(is_executable(binary));
@@ -1083,6 +1118,31 @@ done"#;
             [Outcome::Overflow]
         );
         assert!(error("read -r x; kill -ABRT $$", Runtime::Fake).contains("without a response"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_failed_target_is_the_ports_failure() {
+        use std::os::unix::process::ExitStatusExt;
+        let exit = |code: i32| ExitStatus::from_raw(code << 8);
+        let trial = BuildMode::Trial { only: "max".into() };
+        assert!(worker_failure(&BuildMode::Proved, exit(0), "").is_none());
+        assert!(worker_failure(&BuildMode::Proved, exit(1), "ERROR: goal open").is_none());
+        for code in [2, 8, 33, 34, 36, 37] {
+            let failure = worker_failure(&BuildMode::Proved, exit(code), "log").unwrap();
+            assert!(
+                failure.0.contains(&format!("Bazel exited {code}")),
+                "{failure}"
+            );
+            assert!(worker_failure(&BuildMode::Unproved, exit(code), "log").is_some());
+            assert!(worker_failure(&trial, exit(code), "log").is_none());
+        }
+        assert!(worker_failure(&BuildMode::Proved, ExitStatus::from_raw(9), "").is_some());
+        let missing = "ERROR: Executing genrule @@rattle+//:bootstrapped failed: missing input file '@@rattle+//:build/rattle'";
+        for mode in [BuildMode::Proved, trial] {
+            let failure = worker_failure(&mode, exit(1), missing).unwrap();
+            assert!(failure.0.contains("build/rattle"), "{failure}");
+        }
     }
 
     #[cfg(unix)]

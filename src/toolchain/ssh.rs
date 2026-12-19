@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 
 use super::{
     BAZEL_UNAVAILABLE, BuildMode, BuildReport, DISK_CACHE, PortOutcome, Runtime, Staged, TempDir,
-    Toolchain, WorkerUnavailable, capture, case_timeout, nonce, replay, snapshot,
+    Toolchain, WorkerUnavailable, capture, case_timeout, nonce, replay, snapshot, worker_failure,
 };
 use crate::manifest::{WorkerConfig, WorkerKind, sha256};
 use crate::model::ScalarType;
@@ -338,6 +338,9 @@ impl Staged for SshStage {
             Some(self.plan.checked),
             revision,
         );
+        if let Some(failure) = worker_failure(&mode, output.status, &report.log) {
+            return Err(failure.into());
+        }
         if report.success {
             self.mode = Some(mode);
         }
