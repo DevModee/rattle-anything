@@ -721,6 +721,7 @@ mod tests {
                 real_proved: self.response.real_proved && mode == BuildMode::Proved,
                 build_id: self.response.build_id.clone(),
                 checked: self.response.checked,
+                revision: None,
             })
         }
 

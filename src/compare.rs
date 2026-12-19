@@ -544,6 +544,7 @@ mod tests {
             real_proved: true,
             build_id: String::new(),
             checked: Some(Checked::Off),
+            revision: None,
         };
         assert_eq!(
             verification(WorkerKind::Local, BuildMode::Unproved, &build),

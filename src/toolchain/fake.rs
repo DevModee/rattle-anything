@@ -94,7 +94,7 @@ impl Staged for FakeStage {
             self.timeout,
             None,
         )?;
-        let report = BuildReport::new(&output, &mode, &self.stage.id, None);
+        let report = BuildReport::new(&output, &mode, &self.stage.id, None, None);
         if report.success && !matches!(mode, BuildMode::Trial { .. }) {
             self.binary = Some(binary);
         }

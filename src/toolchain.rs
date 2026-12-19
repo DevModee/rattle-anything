@@ -45,12 +45,14 @@ pub struct BuildReport {
     pub log: String,
     /// Rattle's open-goal diagnostics as printed by the build.
     pub open_goals: String,
-    /// True only on successful full harness builds on real workers.
+    /// True only on successful full harness builds on real workers that passed the doctor checks.
     pub real_proved: bool,
     /// Identifies the staged workspace used to build the harness.
     pub build_id: String,
     /// Bazel checked-proof setting, when Bazel was used.
     pub checked: Option<Checked>,
+    /// Rattle revision verified by the doctor checks before a proved build.
+    pub revision: Option<String>,
 }
 
 /// A configured backend used by compare, prove and gate.
@@ -86,7 +88,7 @@ pub fn for_worker(config: &WorkerConfig) -> Result<Box<dyn Toolchain>> {
 ///
 /// CLI callers can downcast to this error to return `crate::cli::EXIT_WORKER`.
 #[derive(Debug)]
-pub struct WorkerUnavailable(String);
+pub struct WorkerUnavailable(pub(crate) String);
 
 impl std::fmt::Display for WorkerUnavailable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -144,7 +146,13 @@ impl BuildMode {
 }
 
 impl BuildReport {
-    fn new(output: &Output, mode: &BuildMode, id: &str, checked: Option<Checked>) -> Self {
+    fn new(
+        output: &Output,
+        mode: &BuildMode,
+        id: &str,
+        checked: Option<Checked>,
+        revision: Option<String>,
+    ) -> Self {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let log = if !stdout.is_empty() && !stdout.ends_with('\n') && !stderr.is_empty() {
@@ -161,9 +169,26 @@ impl BuildReport {
                 String::new()
             },
             log,
-            real_proved: success && checked.is_some() && *mode == BuildMode::Proved,
+            real_proved: success
+                && checked.is_some()
+                && revision.is_some()
+                && *mode == BuildMode::Proved,
             build_id: id.to_owned(),
             checked,
+            revision,
+        }
+    }
+
+    // A build that exits 0 without leaving the harness binary behind proves nothing.
+    fn require_binary(&mut self, present: bool) {
+        if self.success && !present {
+            self.success = false;
+            self.real_proved = false;
+            if !self.log.is_empty() && !self.log.ends_with('\n') {
+                self.log.push('\n');
+            }
+            self.log
+                .push_str("the build exited 0 but left no harness binary behind\n");
         }
     }
 }
@@ -229,7 +254,7 @@ impl Toolchain for Local {
             output,
             disk_cache,
             timeout: Duration::from_secs(self.config.timeout_s),
-            checked: self.config.checked,
+            config: self.config.clone(),
             binary: None,
         }))
     }
@@ -240,14 +265,19 @@ struct LocalStage {
     output: PathBuf,
     disk_cache: PathBuf,
     timeout: Duration,
-    checked: Checked,
+    config: WorkerConfig,
     binary: Option<PathBuf>,
 }
 
 impl Staged for LocalStage {
     fn build(&mut self, mode: BuildMode) -> Result<BuildReport> {
         self.binary = None;
-        let (verb, args) = mode.bazel_args(self.checked)?;
+        let revision = match mode {
+            BuildMode::Proved => Some(crate::doctor::preflight(&self.config)?),
+            _ => None,
+        };
+        let checked = self.config.checked;
+        let (verb, args) = mode.bazel_args(checked)?;
         let mut command = Command::new("bazel");
         command
             .arg("--batch")
@@ -261,9 +291,13 @@ impl Staged for LocalStage {
             .args(args)
             .current_dir(self.stage.path.join("source"));
         let output = capture(&mut command, self.timeout, None)?;
-        let report = BuildReport::new(&output, &mode, &self.stage.id, Some(self.checked));
+        let mut report = BuildReport::new(&output, &mode, &self.stage.id, Some(checked), revision);
+        let binary = mode.binary(&self.output);
+        if let Some(binary) = &binary {
+            report.require_binary(binary.is_file());
+        }
         if report.success {
-            self.binary = mode.binary(&self.output);
+            self.binary = binary;
         }
         Ok(report)
     }
@@ -865,11 +899,45 @@ done"#;
             stdout: Vec::new(),
             stderr: b"INFO: building\n  goal returns, line 2 : result is bounded\n    where a = args.a\nERROR: Build failed\n".to_vec(),
         };
-        let report = BuildReport::new(&output, &BuildMode::Proved, "build", Some(Checked::Off));
+        let report = BuildReport::new(
+            &output,
+            &BuildMode::Proved,
+            "build",
+            Some(Checked::Off),
+            Some("0".repeat(40)),
+        );
         assert_eq!(
             report.open_goals,
             "  goal returns, line 2 : result is bounded\n    where a = args.a\n"
         );
         assert!(!report.real_proved && !report.success);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_proved_build_needs_a_revision_and_its_binary() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = Output {
+            status: ExitStatus::from_raw(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        let report = |revision: Option<String>| {
+            BuildReport::new(
+                &output,
+                &BuildMode::Proved,
+                "build",
+                Some(Checked::Off),
+                revision,
+            )
+        };
+        assert!(!report(None).real_proved);
+        let mut built = report(Some("0".repeat(40)));
+        assert!(built.real_proved);
+        built.require_binary(true);
+        assert!(built.real_proved && built.success);
+        built.require_binary(false);
+        assert!(!built.real_proved && !built.success);
+        assert!(built.log.contains("no harness binary"));
     }
 }

@@ -4,12 +4,12 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
 use crate::cli::{DoctorArgs, EXIT_PASS, EXIT_USAGE, EXIT_WORKER, Global};
 use crate::manifest::{WorkerConfig, WorkerKind, load_worker};
-use crate::toolchain::{capture, fake, ssh::Ssh, ssh::shell_quote};
+use crate::toolchain::{WorkerUnavailable, capture, fake, ssh::Ssh, ssh::shell_quote};
 
 /// Lowest accepted `MemTotal`. The kernel reserves part of installed RAM, so a 16 GiB
 /// machine reports roughly 15.5 GiB; 15 GiB accepts it and still refuses an 8 GiB one.
@@ -106,6 +106,57 @@ pub fn run(global: &Global, _args: &DoctorArgs) -> Result<i32> {
     } else {
         EXIT_WORKER
     })
+}
+
+/// Runs the doctor's worker checks before a proved build and returns the Rattle revision.
+///
+/// A proved build needs `rattle_rev` set to the full commit hash of the checkout, and every
+/// check (x86-64 Linux with AVX2, RAM, Bazel, revision) to pass. Failed checks are reported
+/// as [`WorkerUnavailable`].
+pub(crate) fn preflight(config: &WorkerConfig) -> Result<String> {
+    let pin = config
+        .rattle_rev
+        .as_deref()
+        .context("a proved build needs rattle_rev, the full commit hash of the Rattle checkout")?;
+    ensure!(
+        matches!(pin.len(), 40 | 64) && pin.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "a proved build needs rattle_rev as a full 40- or 64-digit commit hash, got {pin:?}"
+    );
+    let timeout = Duration::from_secs(config.timeout_s);
+    let probe = match config.kind {
+        WorkerKind::Local => capture(
+            Command::new("bash").args(["-c", &probe_script(config)]),
+            timeout,
+            None,
+        ),
+        WorkerKind::Ssh => Ssh::new(config)?.probe(&probe_script(config)),
+        WorkerKind::Fake => bail!("the fake worker cannot run a proved build"),
+    };
+    let checks = worker_checks(probe, config, "worker probe");
+    let failed: Vec<_> = checks
+        .iter()
+        .filter(|check| !check.ok)
+        .map(|check| format!("{}: {}", check.name, check.detail))
+        .collect();
+    if !failed.is_empty() {
+        return Err(WorkerUnavailable(format!(
+            "refusing a proved build; the worker fails `rattle-anything doctor`: {}",
+            failed.join("; ")
+        ))
+        .into());
+    }
+    let revision = checks
+        .iter()
+        .find(|check| check.name == "Rattle revision")
+        .map(|check| check.detail.clone())
+        .unwrap_or_default();
+    if !revision.eq_ignore_ascii_case(pin) {
+        return Err(WorkerUnavailable(format!(
+            "refusing a proved build; Rattle checkout is at {revision}, rattle_rev is {pin}"
+        ))
+        .into());
+    }
+    Ok(revision)
 }
 
 fn tool(name: &'static str, command: &mut Command, timeout: Duration) -> Check {
@@ -239,6 +290,29 @@ mod tests {
                 "--json".into(),
             ]));
         }
+    }
+
+    #[test]
+    fn proved_builds_need_a_pinned_revision_and_passing_checks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("MODULE.bazel"), "").unwrap();
+        let mut config = WorkerConfig::new(WorkerKind::Local);
+        config.rattle_root = Some(root);
+        config.timeout_s = 10;
+        let error = preflight(&config).unwrap_err();
+        assert!(format!("{error:#}").contains("rattle_rev"), "{error:#}");
+        config.rattle_rev = Some("abcdef1".into());
+        let error = preflight(&config).unwrap_err();
+        assert!(format!("{error:#}").contains("full 40"), "{error:#}");
+        // An empty module that is not a Git checkout fails the revision check on any host.
+        config.rattle_rev = Some("0".repeat(40));
+        let error = preflight(&config).unwrap_err();
+        assert!(error.is::<WorkerUnavailable>(), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("Rattle revision"),
+            "{error:#}"
+        );
     }
 
     #[test]

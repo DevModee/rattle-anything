@@ -13,7 +13,7 @@ use crate::cli::{EXIT_FAIL, EXIT_PASS, EXIT_USAGE, EXIT_WORKER, GateArgs, Global
 use crate::compare;
 use crate::contract;
 use crate::literals::{self, Finding, FindingKind};
-use crate::manifest::{self, Manifest, WorkerKind};
+use crate::manifest::{self, Manifest, ResolvedWorker, WorkerKind};
 use crate::model::{
     CASES_FILE, CONTRACTS_FILE, Case, ClauseStatus, ContractSet, OriginalOutcome, Outcome,
     read_cases, wire_args,
@@ -140,6 +140,26 @@ impl GateReport {
         }
         Ok(())
     }
+
+    /// Names the worker, and where its selection came from, on the verdict line.
+    pub fn name_worker(&mut self, worker: &ResolvedWorker) {
+        if let Some(verdict) = self
+            .checks
+            .iter_mut()
+            .find(|check| check.name == "verdict" && check.status != Status::Skip)
+        {
+            let (first, rest) = verdict
+                .detail
+                .split_once('\n')
+                .map_or((verdict.detail.as_str(), ""), |(first, rest)| (first, rest));
+            let mut detail = format!("{first}; worker {} (from {})", worker.name, worker.source);
+            if !rest.is_empty() {
+                detail.push('\n');
+                detail.push_str(rest);
+            }
+            verdict.detail = detail;
+        }
+    }
 }
 
 /// Implements the `gate` subcommand.
@@ -153,14 +173,15 @@ fn run_to(global: &Global, args: &GateArgs, output: &mut impl Write) -> Result<i
         Manifest::load(dir)?;
         let worker = manifest::load_worker(dir, global.worker.as_deref())?;
         let toolchain = toolchain::for_worker(&worker.config)?;
-        anyhow::Ok((worker.config.kind, toolchain))
+        anyhow::Ok((worker, toolchain))
     })();
-    let (kind, toolchain) = match setup {
+    let (worker, toolchain) = match setup {
         Ok(found) => found,
         Err(error) => return write_error(output, global.json, EXIT_USAGE, &error),
     };
-    match gate_with(dir, args, kind, &*toolchain) {
-        Ok(report) => {
+    match gate_with(dir, args, worker.config.kind, &*toolchain) {
+        Ok(mut report) => {
+            report.name_worker(&worker);
             report.write(&mut *output, global.json)?;
             Ok(report.exit_code())
         }
@@ -543,14 +564,16 @@ fn check_verdict(simulated: bool, worker: WorkerKind, build: &Build, contracts: 
     match failure {
         Some(reason) => Check::fail(NAME, reason),
         None => {
-            let id = build
-                .report
-                .as_ref()
+            let report = build.report.as_ref();
+            let id = report
                 .map(|report| report.build_id.as_str())
                 .unwrap_or_default();
+            let revision = report
+                .and_then(|report| report.revision.as_deref())
+                .unwrap_or("unknown");
             Check::pass(
                 NAME,
-                format!("proved build {id} is the binary that was replayed"),
+                format!("proved build {id} is the binary that was replayed; Rattle {revision}"),
             )
         }
     }
@@ -846,6 +869,7 @@ mod tests {
                 real_proved,
                 build_id: "stage-1".into(),
                 checked: Some(Checked::Off),
+                revision: real_proved.then(|| "ab".repeat(20)),
             })
         }
 
@@ -889,6 +913,22 @@ mod tests {
         assert!(output.contains("verification: proved\nchecked: off\n"));
         assert!(output.ends_with(&format!("{NOT_PROVED}\n")));
         assert!(!output.contains(SIMULATED));
+        let revision = "ab".repeat(20);
+        assert!(
+            check(&report, "verdict").detail.contains(&revision),
+            "{output}"
+        );
+        let mut named = report.clone();
+        named.name_worker(&ResolvedWorker {
+            name: "box".into(),
+            source: manifest::WorkerSource::Project,
+            config: crate::manifest::WorkerConfig::new(WorkerKind::Local),
+        });
+        assert!(
+            check(&named, "verdict")
+                .detail
+                .ends_with("; worker box (from rattle-anything.toml)")
+        );
 
         let report = gate_with(
             project.path(),

@@ -123,7 +123,11 @@ impl Toolchain for Ssh {
             ))
             .into());
         }
-        Ok(Box::new(SshStage { plan, mode: None }))
+        Ok(Box::new(SshStage {
+            plan,
+            config: self.config.clone(),
+            mode: None,
+        }))
     }
 }
 
@@ -212,8 +216,15 @@ impl SshPlan {
             .map(|arg| shell_quote(arg))
             .collect::<Vec<_>>()
             .join(" ");
+        // A build that exits 0 without leaving the harness binary behind fails.
+        let binary = mode.binary(Path::new("build")).map_or_else(String::new, |binary| {
+            format!(
+                "\ntest -x \"$dir/{}\" || {{ echo 'the build exited 0 but left no harness binary behind' >&2; exit 1; }}",
+                binary.display()
+            )
+        });
         Ok(self.argv(&format!(
-            "cd -- \"$dir/source\"\ncommand -v bazel >/dev/null 2>&1 || {{ echo 'bazel is missing' >&2; exit {BAZEL_UNAVAILABLE}; }}\nexec bazel --batch --output_base=\"$dir/build/bazel-output\" {verb} --disk_cache=\"${{base%/}}/{DISK_CACHE}\" --symlink_prefix=\"$dir/build/bazel-\" {args}"
+            "cd -- \"$dir/source\"\ncommand -v bazel >/dev/null 2>&1 || {{ echo 'bazel is missing' >&2; exit {BAZEL_UNAVAILABLE}; }}\nbazel --batch --output_base=\"$dir/build/bazel-output\" {verb} --disk_cache=\"${{base%/}}/{DISK_CACHE}\" --symlink_prefix=\"$dir/build/bazel-\" {args} || exit \"$?\"{binary}"
         ), true))
     }
 
@@ -294,12 +305,17 @@ fn command(argv: &[OsString]) -> Command {
 
 struct SshStage {
     plan: SshPlan,
+    config: WorkerConfig,
     mode: Option<BuildMode>,
 }
 
 impl Staged for SshStage {
     fn build(&mut self, mode: BuildMode) -> Result<BuildReport> {
         self.mode = None;
+        let revision = match mode {
+            BuildMode::Proved => Some(crate::doctor::preflight(&self.config)?),
+            _ => None,
+        };
         let argv = self.plan.build_argv(&mode)?;
         let output = self.plan.connection.capture(&argv, None)?;
         if output.status.code() == Some(BAZEL_UNAVAILABLE) {
@@ -309,7 +325,13 @@ impl Staged for SshStage {
             ))
             .into());
         }
-        let report = BuildReport::new(&output, &mode, &self.plan.name, Some(self.plan.checked));
+        let report = BuildReport::new(
+            &output,
+            &mode,
+            &self.plan.name,
+            Some(self.plan.checked),
+            revision,
+        );
         if report.success {
             self.mode = Some(mode);
         }
@@ -554,6 +576,7 @@ mod tests {
         let remote_dir = good.remote_dir.clone();
         drop(SshStage {
             plan: good,
+            config: worker(temp.path()),
             mode: None,
         });
         assert!(!remote_dir.exists());
