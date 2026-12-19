@@ -16,8 +16,9 @@ pub fn run(global: &Global, args: &RecordArgs) -> Result<i32> {
     run_with_timeout(global, args, drivers::DEFAULT_TIMEOUT)
 }
 
-/// Runs recording with an explicit per-pass driver timeout.
-pub fn run_with_timeout(global: &Global, args: &RecordArgs, timeout: Duration) -> Result<i32> {
+/// Runs recording with an explicit base driver timeout; each pass gets
+/// [`drivers::batch_timeout`]`(base, inputs)`.
+pub fn run_with_timeout(global: &Global, args: &RecordArgs, base: Duration) -> Result<i32> {
     let dir = global.dir.as_deref().unwrap_or_else(|| Path::new("."));
     let manifest = match Manifest::load(dir) {
         Ok(manifest) => manifest,
@@ -50,6 +51,7 @@ pub fn run_with_timeout(global: &Global, args: &RecordArgs, timeout: Duration) -
         }
     };
 
+    let timeout = drivers::batch_timeout(base, inputs.len());
     let first = match drivers::evaluate_with_timeout(dir, &manifest, &inputs, timeout) {
         Ok(cases) => cases,
         Err(err) => {

@@ -19,8 +19,11 @@ pub const PYTHON_DRIVER: &str = include_str!("drivers/driver.py");
 /// Protocol fingerprint hashed into [`crate::manifest::Lock`] for `cmd` drivers.
 pub const CMD_DRIVER_ID: &[u8] = b"cmd-jsonl-v1";
 
-/// Default timeout for a driver evaluation batch.
+/// Base timeout for a driver evaluation batch, before [`PER_INPUT_TIMEOUT`] is added.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Time added to a batch's deadline for each input, so large batches of slow originals finish.
+pub const PER_INPUT_TIMEOUT: Duration = Duration::from_millis(10);
 
 const MAX_CAPTURED_STDERR: usize = 64 * 1024;
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -33,7 +36,14 @@ pub fn driver_bytes(lang: SourceLang) -> &'static [u8] {
     }
 }
 
-/// Evaluates `inputs` against the original configured in `manifest` using [`DEFAULT_TIMEOUT`].
+/// Deadline for a batch of `count` inputs: `base` plus [`PER_INPUT_TIMEOUT`] per input.
+pub fn batch_timeout(base: Duration, count: usize) -> Duration {
+    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    base.saturating_add(PER_INPUT_TIMEOUT.saturating_mul(count))
+}
+
+/// Evaluates `inputs` against the original configured in `manifest` with a deadline of
+/// [`batch_timeout`]`(`[`DEFAULT_TIMEOUT`]`, inputs.len())`.
 ///
 /// Each input tuple produces one validated [`Case`] in the same order.
 pub fn evaluate(
@@ -41,7 +51,8 @@ pub fn evaluate(
     manifest: &Manifest,
     inputs: &[Vec<Value>],
 ) -> Result<Vec<Case>> {
-    evaluate_with_timeout(project_dir, manifest, inputs, DEFAULT_TIMEOUT)
+    let timeout = batch_timeout(DEFAULT_TIMEOUT, inputs.len());
+    evaluate_with_timeout(project_dir, manifest, inputs, timeout)
 }
 
 /// Evaluates `inputs` against the original configured in `manifest` with an explicit timeout.
@@ -361,6 +372,17 @@ mod tests {
 
     fn sig(s: &str) -> Sig {
         s.parse().expect("valid sig")
+    }
+
+    #[test]
+    fn batch_timeout_scales_with_the_input_count() {
+        assert_eq!(batch_timeout(DEFAULT_TIMEOUT, 0), DEFAULT_TIMEOUT);
+        // A held-out run over u8 x u8 gets about 11 minutes, not 30 seconds.
+        assert_eq!(
+            batch_timeout(DEFAULT_TIMEOUT, 65_536),
+            Duration::from_millis(30_000 + 655_360)
+        );
+        assert!(batch_timeout(DEFAULT_TIMEOUT, usize::MAX) > Duration::from_secs(3600));
     }
 
     #[test]
