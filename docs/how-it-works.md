@@ -13,7 +13,7 @@ init -> record -> scaffold -> compare -> infer -> accept -> prove -> gate
 5. **compare** replays recorded cases against the port.
 6. **infer** mines the recording for candidate clauses and writes `contracts.toml`.
 7. **accept** installs chosen candidates into the port, freezes them, and regenerates the guard. It is atomic: a failure leaves files untouched.
-8. **prove** runs the proved build on the worker and prints open goals. It never synthesises proofs. `--only PREFIX` is a trial.
+8. **prove** runs the proved build on the worker and prints open goals. It never synthesises proofs. `--only PREFIX` is a trial; Rattle names a function in a submodule `module-function`, so `--only util-max` selects `util::max`.
 9. **gate** runs every check.
 
 ## Workspace

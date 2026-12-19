@@ -511,6 +511,18 @@ mod tests {
                 })
                 .is_err()
         );
+        let submodule = BuildMode::Trial {
+            only: "util-max".into(),
+        };
+        assert!(
+            planned_script(&first.build_argv(&submodule).unwrap())
+                .contains("'--' '--only' 'util-max'")
+        );
+        assert!(
+            first
+                .build_argv(&BuildMode::Trial { only: "-x".into() })
+                .is_err()
+        );
 
         config.checked = Checked::Take;
         let take = plan(&config, &workspace).unwrap();

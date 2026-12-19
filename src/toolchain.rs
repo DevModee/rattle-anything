@@ -119,11 +119,13 @@ impl BuildMode {
             Self::Proved => ("build", "//harness:harness"),
             Self::Unproved => ("build", "//harness:harness.fast"),
             Self::Trial { only } => {
+                // Rattle names `module::function` as `module-function` (`antt_name`).
                 ensure!(
                     !only.is_empty()
-                        && only
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+                        && !only.starts_with('-')
+                        && only.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+                        }),
                     "invalid trial function prefix {only:?}"
                 );
                 ("run", "//port:port.dev")

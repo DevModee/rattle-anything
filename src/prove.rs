@@ -412,10 +412,12 @@ pub(crate) fn project_fingerprint(dir: &Path) -> Result<String> {
 fn validate_only_prefix(only: &str) -> Result<()> {
     ensure!(
         !only.is_empty()
+            && !only.starts_with('-')
             && only
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
-        "invalid --only prefix {only:?}: expected ASCII letters, digits or '_'"
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'),
+        "invalid --only prefix {only:?}: expected ASCII letters, digits, '_' or '-' \
+         (Rattle writes `module::function` as `module-function`), not starting with '-'"
     );
     Ok(())
 }
