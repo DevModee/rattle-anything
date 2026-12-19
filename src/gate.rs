@@ -15,13 +15,12 @@ use crate::contract;
 use crate::literals::{self, Finding, FindingKind};
 use crate::manifest::{self, Manifest, ResolvedWorker, WorkerKind};
 use crate::model::{
-    CASES_FILE, CONTRACTS_FILE, Case, ClauseStatus, ContractSet, OriginalOutcome, Outcome,
-    read_cases, wire_args,
+    CASES_FILE, CONTRACTS_FILE, Case, ContractSet, OriginalOutcome, Outcome, read_cases, wire_args,
 };
 use crate::report::{Behavior, NOT_PROVED, Report, Verification};
 use crate::scaffold::{self, WORKSPACE_DIR};
 use crate::toolchain::{self, BuildMode, BuildReport, Toolchain, WorkerUnavailable};
-use crate::{domain, drivers, record};
+use crate::{domain, drivers, infer, record};
 
 /// Names of the gate's checks, in the order they run.
 pub const CHECKS: [&str; 6] = [
@@ -256,7 +255,7 @@ pub fn gate_with(
     let recording = check_recording(dir, &manifest, drift);
     let tables = check_tables(&cases, &inventory, &findings);
     let sources = check_sources(dir, &manifest, &inventory, &findings);
-    let contracts = check_contracts(dir);
+    let contracts = check_contracts(dir, &manifest, cases.as_deref().unwrap_or_default());
     let verdict = check_verdict(
         args.simulated,
         worker,
@@ -555,19 +554,22 @@ fn check_sources(
     }
 }
 
-fn check_contracts(dir: &Path) -> Check {
+// Lists the accepted clauses and their pinning, so a weak contract is visible in the gate.
+fn check_contracts(dir: &Path, manifest: &Manifest, cases: &[Case]) -> Check {
     const NAME: &str = "contracts";
     match contract::verify_frozen(dir).and_then(|()| ContractSet::load(dir)) {
         Ok(contracts) => {
-            let installed = contracts
-                .clauses
-                .iter()
-                .filter(|clause| clause.status() != ClauseStatus::Candidate)
-                .count();
-            Check::pass(
-                NAME,
-                format!("{installed} accepted clause(s) installed verbatim; hashes match"),
-            )
+            let (clauses, pinning) = infer::accepted_summary(&manifest.sig, cases, &contracts);
+            let mut detail = format!(
+                "{} accepted clause(s) installed verbatim; hashes match; pinning (accepted) {}",
+                clauses.len(),
+                pinning.summary()
+            );
+            for clause in clauses {
+                detail.push('\n');
+                detail.push_str(&clause);
+            }
+            Check::pass(NAME, detail)
         }
         Err(error) => Check::fail(NAME, format!("{error:#}")),
     }
@@ -812,7 +814,7 @@ mod tests {
             contracts
                 .clauses
                 .iter()
-                .all(|clause| clause.status() != ClauseStatus::Proved)
+                .all(|clause| clause.status() != crate::model::ClauseStatus::Proved)
         );
     }
 
@@ -957,6 +959,9 @@ mod tests {
         assert!(output.contains("verification: proved\nchecked: off\n"));
         assert!(output.ends_with(&format!("{NOT_PROVED}\n")));
         assert!(!output.contains(SIMULATED));
+        let contracts = &check(&report, "contracts").detail;
+        assert!(contracts.contains("; pinning (accepted) "), "{contracts}");
+        assert!(contracts.contains("\nensures { "), "{contracts}");
         let revision = "ab".repeat(20);
         assert!(
             check(&report, "verdict").detail.contains(&revision),

@@ -9,8 +9,11 @@ use serde::Serialize;
 
 use crate::cli::{EXIT_FAIL, EXIT_PASS, EXIT_USAGE, EXIT_WORKER, Global, ProveArgs};
 use crate::contract;
+use crate::infer::{Pinning, accepted_summary};
 use crate::manifest::{Checked, Manifest, WorkerKind, load_worker, sha256};
-use crate::model::{CONTRACTS_FILE, ClauseStatus, ContractSet, ProvedBuild};
+use crate::model::{
+    CASES_FILE, CONTRACTS_FILE, ClauseStatus, ContractSet, ProvedBuild, read_cases,
+};
 use crate::report::{BUILT, NOT_PROVED, SIMULATED, TRIAL, Verification};
 use crate::scaffold::WORKSPACE_DIR;
 use crate::toolchain::{self, BuildMode, Toolchain, WorkerUnavailable};
@@ -44,6 +47,11 @@ pub struct ProveReport {
     pub build_ok: bool,
     /// Number of clauses marked `proved` by this run (always 0 for fake and trial builds).
     pub proved_clauses: usize,
+    /// Accepted and proved clauses as `KIND { TEXT }`, proved ones marked `[proved]`.
+    pub clauses: Vec<String>,
+    /// Pinning of the accepted clauses over the recorded `ok` cases, when they can be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinning: Option<Pinning>,
     /// Open goals extracted from the build log.
     pub open_goals: Vec<OpenGoal>,
     /// Raw build log, included when the build failed.
@@ -71,6 +79,15 @@ impl ProveReport {
         }
         if self.verification == Verification::Proved {
             writeln!(writer, "proved clauses: {}", self.proved_clauses)?;
+        }
+        if !self.clauses.is_empty() {
+            writeln!(writer, "accepted clauses ({}):", self.clauses.len())?;
+            for clause in &self.clauses {
+                writeln!(writer, "  {clause}")?;
+            }
+        }
+        if let Some(pinning) = self.pinning {
+            writeln!(writer, "pinning (accepted): {}", pinning.summary())?;
         }
         if !self.open_goals.is_empty() {
             writeln!(writer, "open goals ({}):", self.open_goals.len())?;
@@ -280,6 +297,20 @@ pub fn prove_with_toolchain(
         EXIT_FAIL
     };
 
+    let (clauses, pinning) = if contracts_path.exists() {
+        let contracts = ContractSet::load(dir)?;
+        let manifest = Manifest::load(dir)?;
+        match read_cases(&dir.join(CASES_FILE)) {
+            Ok(cases) => {
+                let (clauses, pinning) = accepted_summary(&manifest.sig, &cases, &contracts);
+                (clauses, Some(pinning))
+            }
+            Err(_) => (accepted_summary(&manifest.sig, &[], &contracts).0, None),
+        }
+    } else {
+        (Vec::new(), None)
+    };
+
     let report = ProveReport {
         worker: worker_display.to_owned(),
         verification,
@@ -287,6 +318,8 @@ pub fn prove_with_toolchain(
         only: args.only.clone(),
         build_ok: build_report.success,
         proved_clauses,
+        clauses,
+        pinning,
         open_goals,
         log: if build_report.success {
             String::new()
@@ -770,6 +803,13 @@ mod tests {
         assert_eq!(report.checked, Some(Checked::Off));
         assert_eq!(report.proved_clauses, 1);
         assert_eq!(*seen.lock().unwrap(), vec![BuildMode::Proved]);
+        assert_eq!(report.clauses, ["ensures { result ≡ max x y } [proved]"]);
+        // The example has no recording, so there is nothing to pin against.
+        assert_eq!(report.pinning, None);
+        let mut text = Vec::new();
+        report.write(&mut text, false).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("accepted clauses (1):\n  ensures { result ≡ max x y } [proved]\n"));
 
         let loaded = ContractSet::load(temp.path()).unwrap();
         assert_eq!(loaded.clauses[0].status(), ClauseStatus::Proved);

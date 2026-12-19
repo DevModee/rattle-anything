@@ -43,6 +43,48 @@ impl Pinning {
     pub fn percent(self) -> f64 {
         self.share() * 100.0
     }
+
+    /// Formats as `PINNED/TOTAL (P%)`, adding the opaque clause count when there are any.
+    pub fn summary(self) -> String {
+        let mut text = format!("{}/{} ({:.1}%", self.pinned, self.total, self.percent());
+        if self.opaque_clauses > 0 {
+            let noun = if self.opaque_clauses == 1 {
+                "clause"
+            } else {
+                "clauses"
+            };
+            text.push_str(&format!(", {} opaque {noun}", self.opaque_clauses));
+        }
+        text.push(')');
+        text
+    }
+}
+
+/// The accepted and proved clauses as `KIND { TEXT }`, proved ones marked `[proved]`, and
+/// their pinning over the recorded `ok` cases.
+pub fn accepted_summary(
+    sig: &Sig,
+    cases: &[Case],
+    contracts: &ContractSet,
+) -> (Vec<String>, Pinning) {
+    let accepted: Vec<Clause> = contracts
+        .clauses
+        .iter()
+        .filter(|clause| clause.status() != ClauseStatus::Candidate)
+        .cloned()
+        .collect();
+    let lines = accepted
+        .iter()
+        .map(|clause| {
+            let proved = if clause.status() == ClauseStatus::Proved {
+                " [proved]"
+            } else {
+                ""
+            };
+            format!("{} {{ {} }}{proved}", clause.kind().as_str(), clause.text())
+        })
+        .collect();
+    (lines, compute_pinning(sig, cases, &accepted))
 }
 
 /// Summary of an `infer` run, for human and JSON output.
@@ -114,29 +156,7 @@ impl InferReport {
 }
 
 fn write_pinning_line(writer: &mut impl Write, label: &str, pinning: Pinning) -> io::Result<()> {
-    if pinning.opaque_clauses > 0 {
-        let noun = if pinning.opaque_clauses == 1 {
-            "clause"
-        } else {
-            "clauses"
-        };
-        writeln!(
-            writer,
-            "{label}: {}/{} ({:.1}%, {} opaque {noun})",
-            pinning.pinned,
-            pinning.total,
-            pinning.percent(),
-            pinning.opaque_clauses,
-        )
-    } else {
-        writeln!(
-            writer,
-            "{label}: {}/{} ({:.1}%)",
-            pinning.pinned,
-            pinning.total,
-            pinning.percent(),
-        )
-    }
+    writeln!(writer, "{label}: {}", pinning.summary())
 }
 
 /// Implements the `infer` subcommand.
