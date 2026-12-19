@@ -7,7 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -296,6 +296,21 @@ impl WorkerConfig {
         );
         Ok(())
     }
+
+    /// The `rattle_rev` a proved build is pinned to: a full 40- or 64-digit hexadecimal
+    /// commit hash, compared with the checkout's revision ignoring case.
+    ///
+    /// Every command checks it before staging a proved build and exits 2 when it fails.
+    pub fn proof_pin(&self) -> Result<&str> {
+        let pin = self.rattle_rev.as_deref().context(
+            "a proved build needs rattle_rev, the full commit hash of the Rattle checkout",
+        )?;
+        ensure!(
+            matches!(pin.len(), 40 | 64) && pin.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "a proved build needs rattle_rev as a full 40- or 64-digit commit hash, got {pin:?}"
+        );
+        Ok(pin)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -307,13 +322,27 @@ struct WorkerTables {
 
 impl WorkerTables {
     fn load(path: &Path) -> Result<Self> {
-        match fs::read_to_string(path) {
+        let tables: Self = match fs::read_to_string(path) {
             Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", path.display()));
+            }
+        };
+        // A profile named after a backend would let `--worker fake` select another backend.
+        if let Some(name) = tables
+            .workers
+            .keys()
+            .find(|name| WorkerKind::from_name(name).is_some())
+        {
+            bail!(
+                "{}: [workers.{name}] uses a reserved backend name; rename the profile",
+                path.display()
+            );
         }
+        Ok(tables)
     }
 
     fn select(mut self, name: Option<&str>) -> Option<WorkerConfig> {
@@ -351,21 +380,46 @@ impl fmt::Display for WorkerSource {
     }
 }
 
-/// A selected worker with the name and source to report to the user.
+/// A selected worker with the name, source and defining file to report to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedWorker {
     /// Selected profile or backend name; the backend name for a default `[worker]`.
     pub name: String,
     /// The resolution step that chose this worker.
     pub source: WorkerSource,
+    /// The file whose table defined the worker; `None` for a backend's built-in defaults.
+    pub file: Option<PathBuf>,
     /// The worker's configuration.
     pub config: WorkerConfig,
 }
 
+impl ResolvedWorker {
+    /// Describes the selection, the defining file, the backend and where it builds, as
+    /// `from SOURCE; defined in FILE; kind KIND[, host HOST][, rattle_root ROOT]`.
+    pub fn provenance(&self) -> String {
+        let mut text = format!("from {}; ", self.source);
+        match &self.file {
+            Some(file) => write!(text, "defined in {}", file.display()),
+            None => write!(text, "built-in {} defaults", self.config.kind.as_str()),
+        }
+        .expect("writing to a String cannot fail");
+        write!(text, "; kind {}", self.config.kind.as_str())
+            .expect("writing to a String cannot fail");
+        if let Some(host) = &self.config.host {
+            write!(text, ", host {host}").expect("writing to a String cannot fail");
+        }
+        if let Some(root) = &self.config.rattle_root {
+            write!(text, ", rattle_root {}", root.display())
+                .expect("writing to a String cannot fail");
+        }
+        text
+    }
+}
+
 impl fmt::Display for ResolvedWorker {
-    /// Formats as `worker: NAME (from SOURCE)`.
+    /// Formats as `worker: NAME (PROVENANCE)`; see [`ResolvedWorker::provenance`].
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "worker: {} (from {})", self.name, self.source)
+        write!(f, "worker: {} ({})", self.name, self.provenance())
     }
 }
 
@@ -398,22 +452,24 @@ fn resolve_worker(
         (None, None) => None,
     };
     let name = selection.map(|(name, _)| name);
-    let mut found = WorkerTables::load(&dir.join(MANIFEST_FILE))?
+    let project_file = dir.join(MANIFEST_FILE);
+    let mut found = WorkerTables::load(&project_file)?
         .select(name)
-        .map(|config| (config, WorkerSource::Project));
+        .map(|config| (config, WorkerSource::Project, Some(project_file)));
     if found.is_none()
         && let Some(home) = home
     {
-        found = WorkerTables::load(&home.join(USER_CONFIG))?
+        let user_file = home.join(USER_CONFIG);
+        found = WorkerTables::load(&user_file)?
             .select(name)
-            .map(|config| (config, WorkerSource::User));
+            .map(|config| (config, WorkerSource::User, Some(user_file)));
     }
     if found.is_none() {
         found = name
             .and_then(WorkerKind::from_name)
-            .map(|kind| (WorkerConfig::new(kind), WorkerSource::Project));
+            .map(|kind| (WorkerConfig::new(kind), WorkerSource::Project, None));
     }
-    let (config, file_source) = found.ok_or_else(|| match name {
+    let (config, file_source, file) = found.ok_or_else(|| match name {
         Some(name) => anyhow!("unknown worker {name:?}"),
         None => anyhow!("no [worker] configured in {MANIFEST_FILE} or ~/{USER_CONFIG}"),
     })?;
@@ -425,6 +481,7 @@ fn resolve_worker(
     Ok(ResolvedWorker {
         name,
         source,
+        file,
         config,
     })
 }
@@ -445,7 +502,18 @@ pub fn sha256(data: &[u8]) -> String {
 /// hashed text holds one `PATH\0FILE_SHA256\n` line per file. Symlinks and other non-regular
 /// entries are rejected, and a missing directory is an error.
 pub fn tree_sha256(dir: &Path) -> Result<String> {
-    fn walk(dir: &Path, prefix: &str, files: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    tree_sha256_skipping(dir, &[])
+}
+
+/// [`tree_sha256`], leaving out regular files with one of the `skipped` names wherever they
+/// are, such as the `.DS_Store` Finder writes and staging never copies.
+pub fn tree_sha256_skipping(dir: &Path, skipped: &[&str]) -> Result<String> {
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        skipped: &[&str],
+        files: &mut Vec<(String, PathBuf)>,
+    ) -> Result<()> {
         let entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
         for entry in entries {
             let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
@@ -459,9 +527,11 @@ pub fn tree_sha256(dir: &Path) -> Result<String> {
                 .file_type()
                 .with_context(|| format!("inspecting {}", path.display()))?;
             if kind.is_dir() {
-                walk(&path, &format!("{relative}/"), files)?;
+                walk(&path, &format!("{relative}/"), skipped, files)?;
             } else if kind.is_file() {
-                files.push((relative, path));
+                if !skipped.contains(&name) {
+                    files.push((relative, path));
+                }
             } else {
                 return Err(anyhow!("{} is not a regular file", path.display()));
             }
@@ -470,7 +540,7 @@ pub fn tree_sha256(dir: &Path) -> Result<String> {
     }
 
     let mut files = Vec::new();
-    walk(dir, "", &mut files)?;
+    walk(dir, "", skipped, &mut files)?;
     files.sort();
     let mut listing = String::new();
     for (relative, path) in files {
@@ -851,9 +921,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             shown(None, None),
-            "worker: local (from ~/.config/rattle-anything/config.toml)"
+            format!(
+                "worker: local (from ~/.config/rattle-anything/config.toml; defined in {}; \
+                 kind local, rattle_root /opt/rattle)",
+                user_path.display()
+            )
         );
         assert_eq!(resolve(None, None).unwrap().source, WorkerSource::User);
+        assert_eq!(resolve(None, None).unwrap().file, Some(user_path.clone()));
 
         fs::write(
             project.path().join(MANIFEST_FILE),
@@ -864,9 +939,13 @@ mod tests {
         let project_default = resolve(None, None).unwrap();
         assert_eq!(project_default.source, WorkerSource::Project);
         assert_eq!(project_default.config, WorkerConfig::new(WorkerKind::Fake));
+        let project_file = project.path().join(MANIFEST_FILE);
         assert_eq!(
             shown(None, None),
-            "worker: fake (from rattle-anything.toml)"
+            format!(
+                "worker: fake (from rattle-anything.toml; defined in {}; kind fake)",
+                project_file.display()
+            )
         );
         assert_eq!(shown(None, Some("")), shown(None, None));
 
@@ -875,14 +954,61 @@ mod tests {
         assert_eq!(from_env.config.timeout_s, 5);
         assert_eq!(
             shown(None, Some("u")),
-            "worker: u (from RATTLE_ANYTHING_WORKER)"
+            format!(
+                "worker: u (from RATTLE_ANYTHING_WORKER; defined in {}; kind fake)",
+                user_path.display()
+            )
         );
 
         let from_flag = resolve(Some("u"), Some("p")).unwrap();
         assert_eq!(from_flag.source, WorkerSource::Flag);
         assert_eq!(from_flag.config, WorkerConfig::new(WorkerKind::Fake));
-        assert_eq!(shown(Some("p"), Some("u")), "worker: p (from --worker)");
-        assert_eq!(shown(Some("p"), Some("")), "worker: p (from --worker)");
+        // A project profile shadowing a user profile of the same name is told apart by its file.
+        let from_project = format!(
+            "worker: p (from --worker; defined in {}; kind local, rattle_root /opt/rattle)",
+            project_file.display()
+        );
+        assert_eq!(shown(Some("p"), Some("u")), from_project);
+        assert_eq!(shown(Some("p"), Some("")), from_project);
+        // `--worker fake` takes the project's `[worker]` of that kind.
+        assert_eq!(
+            shown(Some("fake"), None),
+            format!(
+                "worker: fake (from --worker; defined in {}; kind fake)",
+                project_file.display()
+            )
+        );
+    }
+
+    #[test]
+    fn backend_names_are_reserved_for_their_backends() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_path = home.path().join(USER_CONFIG);
+        fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        let resolve = |flag| resolve_worker(project.path(), Some(home.path()), flag, None);
+        for reserved in ["fake", "local", "ssh"] {
+            let table = format!(
+                "[workers.{reserved}]\nkind = 'ssh'\nhost = 'h'\nrattle_root = '/r'\nworkdir = '/w'\n"
+            );
+            fs::write(project.path().join(MANIFEST_FILE), &table).unwrap();
+            let error = resolve(Some("fake")).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("reserved backend name"),
+                "{reserved}: {error:#}"
+            );
+            fs::remove_file(project.path().join(MANIFEST_FILE)).unwrap();
+            fs::write(&user_path, &table).unwrap();
+            assert!(resolve(Some("fake")).is_err(), "{reserved}");
+            fs::remove_file(&user_path).unwrap();
+        }
+        let worker = resolve(Some("fake")).unwrap();
+        assert_eq!(worker.config.kind, WorkerKind::Fake);
+        assert_eq!(worker.file, None);
+        assert_eq!(
+            worker.to_string(),
+            "worker: fake (from --worker; built-in fake defaults; kind fake)"
+        );
     }
 
     #[test]

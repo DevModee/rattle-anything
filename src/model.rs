@@ -452,12 +452,13 @@ impl ProvedBuild {
 
 /// SHA-256 of the project's `rattle/port/` tree (sources, specs, proofs and its BUILD file),
 /// as [`crate::manifest::tree_sha256`] computes it; the hash of no bytes when it is missing.
+/// Finder's `.DS_Store` files are left out, as staging and the gate's `sources` check do.
 ///
 /// A `proved` clause keeps its status only while this matches the value its proof stored.
 pub fn port_fingerprint(dir: &Path) -> Result<String> {
     let port = dir.join(crate::scaffold::WORKSPACE_DIR).join("port");
     match fs::symlink_metadata(&port) {
-        Ok(_) => crate::manifest::tree_sha256(&port),
+        Ok(_) => crate::manifest::tree_sha256_skipping(&port, &[".DS_Store"]),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Ok(crate::manifest::sha256(b""))
         }

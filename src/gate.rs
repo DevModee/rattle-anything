@@ -20,7 +20,7 @@ use crate::model::{
 use crate::report::{Behavior, NOT_PROVED, Report, Verification};
 use crate::scaffold::{self, WORKSPACE_DIR};
 use crate::toolchain::{self, BuildMode, BuildReport, Toolchain, WorkerUnavailable};
-use crate::{domain, drivers, infer, record};
+use crate::{domain, drivers, infer, prove, record};
 
 /// Names of the gate's checks, in the order they run.
 pub const CHECKS: [&str; 6] = [
@@ -90,6 +90,40 @@ impl Check {
     }
 }
 
+/// The seed of the held-out sample and whether `--held-out-seed` fixed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct HeldOutSeed {
+    /// The seed the sample was drawn with.
+    pub seed: u64,
+    /// True when `--held-out-seed` chose it, false when it was random.
+    pub fixed: bool,
+}
+
+impl HeldOutSeed {
+    fn new(args: &GateArgs) -> Self {
+        // A fixed default seed would let a port learn the held-out sample; the seed is printed.
+        match args.held_out_seed {
+            Some(seed) => Self { seed, fixed: true },
+            None => Self {
+                seed: domain::random_seed(),
+                fixed: false,
+            },
+        }
+    }
+}
+
+impl fmt::Display for HeldOutSeed {
+    /// Formats as `seed N (fixed by --held-out-seed)` or `seed N (random)`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let origin = if self.fixed {
+            "fixed by --held-out-seed"
+        } else {
+            "random"
+        };
+        write!(f, "seed {} ({origin})", self.seed)
+    }
+}
+
 /// Every check in order plus the two statuses.
 #[derive(Debug, Clone)]
 pub struct GateReport {
@@ -97,6 +131,8 @@ pub struct GateReport {
     pub checks: Vec<Check>,
     /// Behavior and verification statuses.
     pub report: Report,
+    /// The held-out sample's seed, printed in JSON as `held_out_seed`.
+    pub held_out_seed: HeldOutSeed,
 }
 
 impl GateReport {
@@ -125,6 +161,7 @@ impl GateReport {
             self.report.write(&mut bytes, true)?;
             let mut data: serde_json::Value = serde_json::from_slice(&bytes)?;
             data["checks"] = json!(self.checks);
+            data["held_out_seed"] = json!(self.held_out_seed);
             writeln!(writer, "{data}")?;
         } else {
             for check in &self.checks {
@@ -140,7 +177,8 @@ impl GateReport {
         Ok(())
     }
 
-    /// Names the worker, and where its selection came from, on the verdict line.
+    /// Names the worker, how it was selected, the file that defined it, its backend and where
+    /// it builds, on the verdict line.
     pub fn name_worker(&mut self, worker: &ResolvedWorker) {
         if let Some(verdict) = self
             .checks
@@ -151,7 +189,7 @@ impl GateReport {
                 .detail
                 .split_once('\n')
                 .map_or((verdict.detail.as_str(), ""), |(first, rest)| (first, rest));
-            let mut detail = format!("{first}; worker {} (from {})", worker.name, worker.source);
+            let mut detail = format!("{first}; worker {} ({})", worker.name, worker.provenance());
             if !rest.is_empty() {
                 detail.push('\n');
                 detail.push_str(rest);
@@ -172,6 +210,10 @@ fn run_to(global: &Global, args: &GateArgs, output: &mut impl Write) -> Result<i
         Manifest::load(dir)?;
         let worker = manifest::load_worker(dir, global.worker.as_deref())?;
         let toolchain = toolchain::for_worker(&worker.config)?;
+        // A proved build's pin is configuration: checked before anything is staged.
+        if !args.simulated && worker.config.kind != WorkerKind::Fake {
+            worker.config.proof_pin()?;
+        }
         anyhow::Ok((worker, toolchain))
     })();
     let (worker, toolchain) = match setup {
@@ -225,6 +267,9 @@ pub fn gate_with(
     toolchain: &dyn Toolchain,
 ) -> Result<GateReport> {
     let manifest = Manifest::load(dir)?;
+    // Every check must describe the project that was built: it is fingerprinted now and
+    // again after the last check reads it.
+    let snapshot = prove::project_fingerprint(dir).ok();
     let cases = read_cases(&dir.join(CASES_FILE)).and_then(|cases| {
         for (index, case) in cases.iter().enumerate() {
             case.validate(&manifest.func, &manifest.sig)
@@ -251,11 +296,22 @@ pub fn gate_with(
     } else {
         BuildMode::Proved
     };
-    let (held_out, build, drift) = check_held_out(dir, &manifest, &cases, args, mode, toolchain)?;
-    let recording = check_recording(dir, &manifest, drift);
+    let seed = HeldOutSeed::new(args);
+    let (held_out, build, recheck) =
+        check_held_out(dir, &manifest, &cases, args, seed, mode, toolchain)?;
+    let recording = check_recording(dir, &manifest, recheck);
     let tables = check_tables(&cases, &inventory, &findings);
-    let sources = check_sources(dir, &manifest, &inventory, &findings);
+    let mut sources = check_sources(dir, &manifest, &inventory, &findings);
     let contracts = check_contracts(dir, &manifest, cases.as_deref().unwrap_or_default());
+    if prove::project_fingerprint(dir).ok() != snapshot {
+        sources = Check::fail(
+            "sources",
+            format!(
+                "{CONTRACTS_FILE} or {WORKSPACE_DIR}/ changed while the gate ran, so the checks \
+                 and the build may describe different projects; rerun the gate"
+            ),
+        );
+    }
     let verdict = check_verdict(
         args.simulated,
         worker,
@@ -284,21 +340,35 @@ pub fn gate_with(
     Ok(GateReport {
         checks: vec![recording, held_out, tables, sources, contracts, verdict],
         report,
+        held_out_seed: seed,
     })
 }
 
-// `drift` names the first recorded input on which the original now answers differently.
-fn check_recording(dir: &Path, manifest: &Manifest, drift: Option<String>) -> Check {
+/// What running the original again on the recorded inputs showed.
+enum Recheck {
+    /// It gave every recorded answer again.
+    Confirmed,
+    /// It now answers this recorded input differently.
+    Drift(String),
+    /// The recorded answers could not be checked, for this reason.
+    Unconfirmed(String),
+}
+
+fn check_recording(dir: &Path, manifest: &Manifest, recheck: Recheck) -> Check {
     const NAME: &str = "recording";
     match record::check_lock(dir, manifest) {
-        Ok(stale) if stale.is_empty() => match drift {
-            None => Check::pass(
+        Ok(stale) if stale.is_empty() => match recheck {
+            Recheck::Confirmed => Check::pass(
                 NAME,
                 "lock matches cases, original, signature, driver and seed",
             ),
-            Some(drift) => Check::fail(
+            Recheck::Drift(drift) => Check::fail(
                 NAME,
                 format!("the original no longer gives the recorded answer: {drift}"),
+            ),
+            Recheck::Unconfirmed(reason) => Check::fail(
+                NAME,
+                format!("the recorded answers could not be confirmed: {reason}"),
             ),
         },
         Ok(stale) => Check::fail(
@@ -324,18 +394,22 @@ fn check_held_out(
     manifest: &Manifest,
     cases: &Result<Vec<Case>>,
     args: &GateArgs,
+    seed: HeldOutSeed,
     mode: BuildMode,
     toolchain: &dyn Toolchain,
-) -> Result<(Check, Build, Option<String>)> {
+) -> Result<(Check, Build, Recheck)> {
     const NAME: &str = "held-out";
+    // Every failure keeps the seed, so the run can be repeated.
+    let repeat = format!("{seed}; repeat with --held-out-seed {}", seed.seed);
+    let failed = |detail: String| Check::fail(NAME, format!("{detail}\n{repeat}"));
     let mut build = Build::default();
     let cases = match cases {
         Ok(cases) => cases,
         Err(error) => {
             return Ok((
-                Check::fail(NAME, format!("cannot read the recording: {error:#}")),
+                failed(format!("cannot read the recording: {error:#}")),
                 build,
-                None,
+                Recheck::Unconfirmed("the recording cannot be read".into()),
             ));
         }
     };
@@ -343,14 +417,15 @@ fn check_held_out(
     let limit = args
         .held_out
         .map(|count| usize::try_from(count).unwrap_or(usize::MAX));
-    // A fixed default seed would let a port learn the held-out sample; the seed is printed.
-    let seed = args.held_out_seed.unwrap_or_else(domain::random_seed);
-    let unseen = domain::held_out(sig, cases, limit, seed);
+    let unseen = domain::held_out(sig, cases, limit, seed.seed);
     let scope = match domain::domain_size(sig) {
         Some(size) if size == (cases.len() + unseen.len()) as u128 => {
             "every input in the domain".to_owned()
         }
-        _ => format!("seed {seed}, boundaries and ±1; repeat with --held-out-seed {seed}"),
+        _ => format!(
+            "{seed}, boundaries and ±1; repeat with --held-out-seed {}",
+            seed.seed
+        ),
     };
     // Recorded inputs are evaluated again so a matching port is checked on the whole sample.
     let inputs: Vec<_> = cases
@@ -361,10 +436,11 @@ fn check_held_out(
     let expected = match drivers::evaluate(dir, manifest, &inputs) {
         Ok(expected) => expected,
         Err(error) => {
+            let reason = format!("the original failed when run again: {error:#}");
             return Ok((
-                Check::fail(NAME, format!("the original failed: {error:#}")),
+                failed(format!("the original failed: {error:#}")),
                 build,
-                None,
+                Recheck::Unconfirmed(reason),
             ));
         }
     };
@@ -373,21 +449,21 @@ fn check_held_out(
         .iter()
         .zip(&expected)
         .find(|(recorded, fresh)| recorded.outcome != fresh.outcome)
-        .map(|(recorded, fresh)| {
-            format!(
+        .map_or(Recheck::Confirmed, |(recorded, fresh)| {
+            Recheck::Drift(format!(
                 "{}({}): recorded {}, now {}",
                 recorded.func,
                 wire_args(&recorded.args),
                 outcome_text(&recorded.outcome),
                 outcome_text(&fresh.outcome)
-            )
+            ))
         });
 
     let fail = |stage: &str, error: anyhow::Error| -> Result<Check> {
         if is_worker_unavailable(&error) {
             Err(error)
         } else {
-            Ok(Check::fail(NAME, format!("{stage}: {error:#}")))
+            Ok(failed(format!("{stage}: {error:#}")))
         }
     };
     // The toolchain refuses `..` in workspace paths, so a relative `-C ../proj` is resolved first.
@@ -408,7 +484,7 @@ fn check_held_out(
     build.report = Some(report);
     if !success {
         return Ok((
-            Check::fail(NAME, format!("harness build failed\n{log}")),
+            Check::fail(NAME, format!("harness build failed\n{repeat}\n{log}")),
             build,
             drift,
         ));
@@ -559,7 +635,9 @@ fn check_contracts(dir: &Path, manifest: &Manifest, cases: &[Case]) -> Check {
     const NAME: &str = "contracts";
     match contract::verify_frozen(dir).and_then(|()| ContractSet::load(dir)) {
         Ok(contracts) => {
-            let (clauses, pinning) = infer::accepted_summary(&manifest.sig, cases, &contracts);
+            // The gate never marks a clause proved: any `[proved]` label is stored evidence.
+            let (clauses, pinning) =
+                infer::accepted_summary(&manifest.sig, cases, &contracts, false);
             let mut detail = format!(
                 "{} accepted clause(s) installed verbatim; hashes match; pinning (accepted) {}",
                 clauses.len(),
@@ -742,7 +820,9 @@ fn is_user_glob(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashSet;
+    use std::rc::Rc;
 
     use super::*;
     use crate::manifest::{Checked, WorkerConfig};
@@ -885,12 +965,15 @@ mod tests {
         proved: bool,
         replay_fails: bool,
         built: Cell<usize>,
+        /// Every input line replayed, in order.
+        replayed: Rc<RefCell<Vec<String>>>,
     }
 
     struct MockStage {
         proved: bool,
         replay_fails: bool,
         mode: Option<BuildMode>,
+        replayed: Rc<RefCell<Vec<String>>>,
     }
 
     impl Toolchain for Mock {
@@ -900,6 +983,7 @@ mod tests {
                 proved: self.proved,
                 replay_fails: self.replay_fails,
                 mode: None,
+                replayed: Rc::clone(&self.replayed),
             }))
         }
     }
@@ -922,6 +1006,7 @@ mod tests {
         fn run_cases(&self, lines: &[String], result: ScalarType) -> Result<Vec<PortOutcome>> {
             assert_eq!(result, ScalarType::U8);
             anyhow::ensure!(!self.replay_fails, "harness response garbled");
+            self.replayed.borrow_mut().extend_from_slice(lines);
             Ok(lines
                 .iter()
                 .map(|line| {
@@ -941,6 +1026,7 @@ mod tests {
             proved,
             replay_fails,
             built: Cell::new(0),
+            replayed: Rc::default(),
         }
     }
 
@@ -970,13 +1056,24 @@ mod tests {
         let mut named = report.clone();
         named.name_worker(&ResolvedWorker {
             name: "box".into(),
-            source: manifest::WorkerSource::Project,
-            config: crate::manifest::WorkerConfig::new(WorkerKind::Local),
+            source: manifest::WorkerSource::Env,
+            file: Some(PathBuf::from(
+                "/home/me/.config/rattle-anything/config.toml",
+            )),
+            config: WorkerConfig {
+                host: Some("build@box".into()),
+                rattle_root: Some("/opt/rattle".into()),
+                ..WorkerConfig::new(WorkerKind::Ssh)
+            },
         });
+        let verdict = &check(&named, "verdict").detail;
         assert!(
-            check(&named, "verdict")
-                .detail
-                .ends_with("; worker box (from rattle-anything.toml)")
+            verdict.ends_with(
+                "; worker box (from RATTLE_ANYTHING_WORKER; defined in \
+                 /home/me/.config/rattle-anything/config.toml; kind ssh, host build@box, \
+                 rattle_root /opt/rattle)"
+            ),
+            "{verdict}"
         );
 
         let report = gate_with(
@@ -1047,6 +1144,47 @@ mod tests {
     }
 
     #[test]
+    fn recording_fails_when_the_original_cannot_be_run_again() {
+        let project = accepted();
+        let dir = project.path();
+        let manifest = Manifest::load(dir).unwrap();
+        // The same answers as recorded, until a `crash` file appears beside the original.
+        let original = "import os\n\ndef max(x, y):\n    if os.path.exists(\"crash\"):\n        \
+                        os._exit(3)\n    return x if x > y else y\n";
+        fs::write(manifest.original_path(dir), original).unwrap();
+        let cases = read_cases(&dir.join(CASES_FILE)).unwrap();
+        let lock = manifest::Lock::load(dir).unwrap();
+        manifest::Lock::for_cases(
+            &cases,
+            original.as_bytes(),
+            &manifest.sig,
+            drivers::driver_bytes(manifest.lang),
+            lock.seed,
+        )
+        .unwrap()
+        .save(&dir.join(manifest::LOCK_FILE))
+        .unwrap();
+        let report = gate(dir, &args(true, Some(8)));
+        assert!(report.failed().is_empty(), "{}", text(&report));
+
+        fs::write(manifest.original_path(dir).with_file_name("crash"), "").unwrap();
+        let report = gate(dir, &args(true, Some(8)));
+        assert_eq!(
+            report.failed(),
+            ["recording", "held-out"],
+            "{}",
+            text(&report)
+        );
+        assert!(
+            check(&report, "recording")
+                .detail
+                .starts_with("the recorded answers could not be confirmed: the original failed"),
+            "{}",
+            text(&report)
+        );
+    }
+
+    #[test]
     fn verdict_fails_when_the_sources_fail() {
         let project = accepted();
         fs::write(project.path().join(WORKSPACE_DIR).join("stray.txt"), "x").unwrap();
@@ -1060,6 +1198,56 @@ mod tests {
         assert_eq!(report.failed(), ["sources", "verdict"]);
         assert!(check(&report, "verdict").detail.contains("port sources"));
         assert_eq!(report.report.verification, Verification::Failed);
+    }
+
+    /// Adds a port file while the harness builds, as a concurrent edit would.
+    struct Editing(Mock);
+
+    struct EditingStage {
+        inner: Box<dyn Staged>,
+        file: PathBuf,
+    }
+
+    impl Toolchain for Editing {
+        fn stage(&self, workspace: &Path) -> Result<Box<dyn Staged>> {
+            Ok(Box::new(EditingStage {
+                inner: self.0.stage(workspace)?,
+                file: workspace.join("port/src/later.rt"),
+            }))
+        }
+    }
+
+    impl Staged for EditingStage {
+        fn build(&mut self, mode: BuildMode) -> Result<BuildReport> {
+            fs::write(&self.file, "pub fn later() -> u8 { 0 }\n")?;
+            self.inner.build(mode)
+        }
+
+        fn run_cases(&self, lines: &[String], result: ScalarType) -> Result<Vec<PortOutcome>> {
+            self.inner.run_cases(lines, result)
+        }
+    }
+
+    #[test]
+    fn nothing_is_proved_when_the_project_changes_while_the_gate_runs() {
+        let project = accepted();
+        let report = gate_with(
+            project.path(),
+            &args(false, Some(8)),
+            WorkerKind::Local,
+            &Editing(mock(true, false)),
+        )
+        .unwrap();
+        assert_eq!(report.failed(), ["sources", "verdict"], "{}", text(&report));
+        assert!(
+            check(&report, "sources")
+                .detail
+                .contains("changed while the gate ran"),
+            "{}",
+            text(&report)
+        );
+        assert_eq!(report.report.verification, Verification::Failed);
+        assert_eq!(report.report.behavior, Behavior::Fail);
     }
 
     #[test]
@@ -1079,15 +1267,61 @@ mod tests {
     #[test]
     fn held_out_flags_limit_and_seed_the_sample() {
         let project = accepted();
-        let mut limited = args(true, Some(10));
-        limited.held_out_seed = Some(7);
-        let report = gate(project.path(), &limited);
+        let recorded: Vec<String> = read_cases(&project.path().join(CASES_FILE))
+            .unwrap()
+            .iter()
+            .map(|case| wire_args(&case.args))
+            .collect();
+        // The held-out inputs one simulated gate replays after the recorded ones.
+        let sample = |seed: Option<u64>| {
+            let toolchain = mock(false, false);
+            let mut limited = args(true, Some(10));
+            limited.held_out_seed = seed;
+            let report =
+                gate_with(project.path(), &limited, WorkerKind::Local, &toolchain).unwrap();
+            assert!(report.failed().is_empty(), "{}", text(&report));
+            let lines = toolchain.replayed.borrow().clone();
+            assert_eq!(lines[..recorded.len()], recorded[..]);
+            (report, lines[recorded.len()..].to_vec())
+        };
+
+        let (report, held_out) = sample(Some(7));
+        assert_eq!(held_out.len(), 10);
         let detail = &check(&report, "held-out").detail;
         assert!(
             detail.starts_with("256/256 recorded and 10/10 held-out inputs match"),
             "{detail}"
         );
-        assert!(detail.contains("seed 7"), "{detail}");
+        assert!(
+            detail.contains("seed 7 (fixed by --held-out-seed)"),
+            "{detail}"
+        );
+        // A fixed seed replays the same inputs, none of them recorded; another seed differs.
+        assert_eq!(sample(Some(7)).1, held_out);
+        let recorded: HashSet<_> = recorded.iter().collect();
+        assert!(held_out.iter().all(|line| !recorded.contains(line)));
+        assert_ne!(sample(Some(8)).1, held_out);
+
+        let mut bytes = Vec::new();
+        report.write(&mut bytes, true).unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["held_out_seed"], json!({"seed": 7, "fixed": true}));
+
+        let (random, _) = sample(None);
+        assert!(!random.held_out_seed.fixed);
+        let shown = format!("seed {} (random)", random.held_out_seed.seed);
+        assert!(check(&random, "held-out").detail.contains(&shown));
+
+        // A failed replay still names the seed to repeat it with.
+        let mut fixed = args(false, Some(10));
+        fixed.held_out_seed = Some(7);
+        let failed =
+            gate_with(project.path(), &fixed, WorkerKind::Local, &mock(true, true)).unwrap();
+        let detail = &check(&failed, "held-out").detail;
+        assert!(
+            detail.contains("seed 7 (fixed by --held-out-seed); repeat with --held-out-seed 7"),
+            "{detail}"
+        );
     }
 
     #[test]

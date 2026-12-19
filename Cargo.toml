@@ -10,6 +10,8 @@ keywords = ["rattle", "verification", "porting", "contracts", "testing"]
 categories = ["development-tools", "command-line-utilities"]
 include = [
     "/src",
+    "/docs",
+    "/tests/golden",
     "/templates",
     "/examples",
     "/skills",

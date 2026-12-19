@@ -2,6 +2,7 @@
 
 use std::env;
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -59,10 +60,13 @@ impl Ssh {
         let temporary = TempDir::new_in(None)?;
         let source = temporary.path.join("source");
         let paths = snapshot(workspace, &source, rattle_root)?;
+        // The archive goes to a file and is read whole: captured output is cut at a limit
+        // meant for diagnostics, and a cut archive would be digested and sent as if complete.
+        let archive_path = temporary.path.join("archive.tar");
         let mut tar = Command::new("tar");
         tar.env("COPYFILE_DISABLE", "1")
             .arg("-cf")
-            .arg("-")
+            .arg(&archive_path)
             .arg("-C")
             .arg(&source)
             .arg("--")
@@ -73,8 +77,10 @@ impl Ssh {
             "tar failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
+        let archive = fs::read(&archive_path)
+            .with_context(|| format!("reading {}", archive_path.display()))?;
 
-        let digest = sha256(&output.stdout);
+        let digest = sha256(&archive);
         let project = if workspace.file_name().is_some_and(|name| name == "rattle") {
             workspace.parent().and_then(Path::file_name)
         } else {
@@ -102,7 +108,7 @@ impl Ssh {
             name,
             checked: self.config.checked,
             connection: self.connection.clone(),
-            archive: output.stdout,
+            archive,
             digest,
         })
     }
@@ -361,7 +367,6 @@ mod tests {
     use super::*;
     use crate::manifest::Checked;
     use crate::scaffold;
-    use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn worker(dir: &Path) -> WorkerConfig {
@@ -494,6 +499,31 @@ mod tests {
         let take = plan(&config, &workspace).unwrap();
         let argv = take.build_argv(&BuildMode::Proved).unwrap();
         assert!(planned_script(&argv).contains("'--define' 'checked=take'"));
+    }
+
+    #[test]
+    fn a_workspace_larger_than_the_capture_limit_is_archived_whole() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = workspace(temp.path());
+        // Past the 64 MiB kept from a command's output, with a distinct last line.
+        let mut large = vec![b'/'; 65 * 1024 * 1024];
+        large.extend_from_slice(b"\n// the last line\n");
+        fs::write(workspace.join("port/src/large.rt"), &large).unwrap();
+        let planned = plan(&worker(temp.path()), &workspace).unwrap();
+        assert!(planned.archive.len() > large.len());
+        assert_eq!(planned.digest, sha256(&planned.archive));
+        let listed = temp.path().join("listed");
+        fs::create_dir(&listed).unwrap();
+        let mut tar = Command::new("tar")
+            .args(["-xf", "-", "-C"])
+            .arg(&listed)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(tar.stdin.as_mut().unwrap(), &planned.archive).unwrap();
+        drop(tar.stdin.take());
+        assert!(tar.wait().unwrap().success());
+        assert_eq!(fs::read(listed.join("port/src/large.rt")).unwrap(), large);
     }
 
     #[test]

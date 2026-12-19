@@ -329,7 +329,7 @@ impl Staged for LocalStage {
         let mut report = BuildReport::new(&output, &mode, &self.stage.id, Some(checked), revision);
         let binary = mode.binary(&self.output);
         if let Some(binary) = &binary {
-            report.require_binary(binary.is_file());
+            report.require_binary(is_executable(binary));
         }
         if report.success {
             self.binary = binary;
@@ -349,6 +349,23 @@ impl Staged for LocalStage {
             case_timeout(self.timeout),
             Runtime::Local,
         )
+    }
+}
+
+// A harness the build left behind must be a regular file this user may execute, as the
+// SSH worker's `test -x` requires.
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
     }
 }
 
@@ -753,9 +770,12 @@ impl Harness {
         #[cfg(not(unix))]
         let signal = None;
         // Only the ways a port itself stops count as its outcome: on Rattle a panic is SIGILL
-        // and a stack overflow SIGTRAP (128 + signal through the SSH shell); the fake's panic
-        // exits 101 and its stack overflow aborts with Rust's message. Anything else, such as
-        // SIGKILL or a missing stage, is not an answer from the port.
+        // and a stack overflow SIGTRAP; the fake's panic exits 101 and its stack overflow
+        // aborts with Rust's message. Anything else, such as SIGKILL or a missing stage, is
+        // not an answer from the port. Locally the signal itself is seen, so an ordinary exit
+        // 132 or 133 is not one; through the SSH shell a signal arrives as 128 + signal and
+        // cannot be told from such an exit, which the core-only port and generated harness
+        // have no way to make.
         let outcome = match runtime {
             Runtime::Ssh => match code {
                 Some(255) => {
@@ -778,9 +798,9 @@ impl Harness {
                 Some(133) => Some(Outcome::Overflow),
                 _ => None,
             },
-            Runtime::Local => match (signal, code) {
-                (Some(4), _) | (_, Some(132)) => Some(Outcome::Abort),
-                (Some(5), _) | (_, Some(133)) => Some(Outcome::Overflow),
+            Runtime::Local => match signal {
+                Some(4) => Some(Outcome::Abort),
+                Some(5) => Some(Outcome::Overflow),
                 _ => None,
             },
             Runtime::Fake => match (signal, code) {
@@ -991,11 +1011,20 @@ done"#;
 
     #[test]
     fn drain_keeps_only_the_first_bytes() {
-        let output = drain(io::repeat(b'x').take(10_000), 100)
-            .recv()
-            .unwrap()
-            .unwrap();
-        assert_eq!(output, vec![b'x'; 100]);
+        // Distinct head and tail, so keeping the last bytes instead would fail.
+        let stream = io::repeat(b'h')
+            .take(100)
+            .chain(io::repeat(b't').take(10_000));
+        let output = drain(stream, 100).recv().unwrap().unwrap();
+        assert_eq!(output, vec![b'h'; 100]);
+        let output = drain(
+            io::repeat(b'h').take(60).chain(io::repeat(b't').take(80)),
+            100,
+        )
+        .recv()
+        .unwrap()
+        .unwrap();
+        assert_eq!(output, [vec![b'h'; 60], vec![b't'; 40]].concat());
     }
 
     #[cfg(unix)]
@@ -1024,6 +1053,9 @@ done"#;
         assert!(error("read -r x; kill -KILL $$", Runtime::Local).contains("without a response"));
         assert!(error("read -r x; kill -SEGV $$", Runtime::Local).contains("without a response"));
         assert!(error("read -r x; exit 1", Runtime::Local).contains("without a response"));
+        // Locally only the signal counts, not an exit code that looks like one.
+        assert!(error("read -r x; exit 132", Runtime::Local).contains("without a response"));
+        assert!(error("read -r x; exit 133", Runtime::Local).contains("without a response"));
         assert_eq!(
             run("read -r x; exit 132", Runtime::Ssh).unwrap(),
             [Outcome::Abort]
@@ -1074,6 +1106,21 @@ done"#;
             "  goal returns, line 2 : result is bounded\n    where a = args.a\n"
         );
         assert!(!report.real_proved && !report.success);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_harness_must_be_an_executable_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let harness = temp.path().join("harness");
+        assert!(!is_executable(&harness));
+        fs::write(&harness, "not a program").unwrap();
+        fs::set_permissions(&harness, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable(&harness));
+        fs::set_permissions(&harness, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable(&harness));
+        assert!(!is_executable(temp.path()));
     }
 
     #[cfg(unix)]

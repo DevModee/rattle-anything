@@ -47,7 +47,8 @@ pub struct ProveReport {
     pub build_ok: bool,
     /// Number of clauses marked `proved` by this run (always 0 for fake and trial builds).
     pub proved_clauses: usize,
-    /// Accepted and proved clauses as `KIND { TEXT }`, proved ones marked `[proved]`.
+    /// Accepted and proved clauses as `KIND { TEXT }`; proved ones are marked `[proved]` when
+    /// this run proved them, else `[proved by an earlier build]`.
     pub clauses: Vec<String>,
     /// Pinning of the accepted clauses over the recorded `ok` cases, when they can be read.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -154,6 +155,15 @@ pub fn run(g: &Global, a: &ProveArgs) -> Result<i32> {
             return Ok(EXIT_USAGE);
         }
     };
+
+    // A full proved build's pin is configuration: checked before anything is staged.
+    if a.only.is_none()
+        && resolved.config.kind != WorkerKind::Fake
+        && let Err(err) = resolved.config.proof_pin()
+    {
+        eprintln!("error: {err:#}");
+        return Ok(EXIT_USAGE);
+    }
 
     let worker_display = resolved.to_string();
     match prove_with_toolchain(&dir, resolved.config.kind, &worker_display, &*toolchain, a) {
@@ -269,17 +279,18 @@ pub fn prove_with_toolchain(
         }
     }
 
-    // The fake never proves anything, whether or not its build succeeded.
+    // The fake never proves anything, in any mode and whether or not its build succeeded;
+    // a fake trial is still a trial, which `only` and the TRIAL notice record.
     let verification = match &mode {
+        _ if worker_kind == WorkerKind::Fake => Verification::Simulated,
         BuildMode::Trial { .. } => Verification::Trial,
-        BuildMode::Proved if worker_kind == WorkerKind::Fake => Verification::Simulated,
         BuildMode::Proved if real_proved && proved_clauses > 0 => Verification::Proved,
         BuildMode::Proved if real_proved => Verification::Built,
         BuildMode::Proved | BuildMode::Unproved => Verification::Failed,
     };
 
     let mut honesty = Vec::new();
-    if verification == Verification::Trial {
+    if matches!(mode, BuildMode::Trial { .. }) {
         honesty.push(TRIAL);
     }
     if verification == Verification::Built {
@@ -297,15 +308,21 @@ pub fn prove_with_toolchain(
         EXIT_FAIL
     };
 
+    // Only this run's real proved build vouches for a proved label; others are history.
+    let proved_now = verification == Verification::Proved;
     let (clauses, pinning) = if contracts_path.exists() {
         let contracts = ContractSet::load(dir)?;
         let manifest = Manifest::load(dir)?;
         match read_cases(&dir.join(CASES_FILE)) {
             Ok(cases) => {
-                let (clauses, pinning) = accepted_summary(&manifest.sig, &cases, &contracts);
+                let (clauses, pinning) =
+                    accepted_summary(&manifest.sig, &cases, &contracts, proved_now);
                 (clauses, Some(pinning))
             }
-            Err(_) => (accepted_summary(&manifest.sig, &[], &contracts).0, None),
+            Err(_) => (
+                accepted_summary(&manifest.sig, &[], &contracts, proved_now).0,
+                None,
+            ),
         }
     } else {
         (Vec::new(), None)
@@ -333,7 +350,10 @@ pub fn prove_with_toolchain(
 }
 
 /// Hash of `contracts.toml` and every file under the workspace, by path and content.
-fn project_fingerprint(dir: &Path) -> Result<String> {
+///
+/// Taken before staging and again after a build, it shows whether what was built and
+/// checked is still the project on disk.
+pub(crate) fn project_fingerprint(dir: &Path) -> Result<String> {
     fn walk(root: &Path, relative: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
         for entry in fs::read_dir(root.join(relative))
             .with_context(|| format!("reading {}", root.join(relative).display()))?
@@ -493,6 +513,7 @@ mod tests {
 
     use crate::cli::{AcceptArgs, Cli, ScaffoldArgs, dispatch};
     use crate::contract::accept_project;
+    use crate::manifest::WorkerConfig;
     use crate::model::{Clause, ClauseKind, ScalarType};
     use crate::scaffold;
     use crate::toolchain::{BuildReport, PortOutcome, Staged};
@@ -662,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn only_flag_runs_trial_and_reports_trial_without_touching_status() {
+    fn only_flag_on_the_fake_is_a_simulated_trial_without_touching_status() {
         for (name, prefix, clauses) in [
             (
                 "max",
@@ -702,7 +723,7 @@ mod tests {
             .unwrap();
 
             assert_eq!(exit_code, EXIT_PASS, "{name}");
-            assert_eq!(report.verification, Verification::Trial, "{name}");
+            assert_eq!(report.verification, Verification::Simulated, "{name}");
             assert_eq!(report.only.as_deref(), Some(prefix), "{name}");
             assert_eq!(report.proved_clauses, 0, "{name}");
             assert_eq!(report.honesty, vec![TRIAL, SIMULATED, NOT_PROVED], "{name}");
@@ -712,7 +733,10 @@ mod tests {
             let text = String::from_utf8(text).unwrap();
             assert!(text.contains(TRIAL) && text.contains(SIMULATED), "{text}");
             assert!(text.contains(NOT_PROVED), "{text}");
-            assert!(text.contains("verification: trial"), "{text}");
+            assert!(
+                text.contains(&format!("trial: {prefix}\nverification: simulated\n")),
+                "{text}"
+            );
 
             let after_contracts = fs::read_to_string(temp.path().join(CONTRACTS_FILE)).unwrap();
             assert_eq!(before_contracts, after_contracts, "{name}");
@@ -837,6 +861,33 @@ mod tests {
         .unwrap();
         assert_eq!(trial_exit, EXIT_FAIL);
         assert_eq!(trial_report.verification, Verification::Trial);
+        assert_eq!(trial_report.honesty, vec![TRIAL, NOT_PROVED]);
+        // A run that proved nothing shows the stored label as an earlier build's evidence.
+        assert_eq!(
+            trial_report.clauses,
+            ["ensures { result ≡ max x y } [proved by an earlier build]"]
+        );
+        let fake = toolchain::for_worker(&WorkerConfig::new(WorkerKind::Fake)).unwrap();
+        let (simulated, _) = prove_with_toolchain(
+            temp.path(),
+            WorkerKind::Fake,
+            "worker: fake",
+            &*fake,
+            &ProveArgs { only: None },
+        )
+        .unwrap();
+        assert_eq!(simulated.verification, Verification::Simulated);
+        let mut text = Vec::new();
+        simulated.write(&mut text, false).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains("ensures { result ≡ max x y } [proved by an earlier build]\n"),
+            "{text}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().last(),
+            Some(&BuildMode::Trial { only: "max".into() })
+        );
         assert_eq!(trial_report.open_goals.len(), 1);
         assert_eq!(
             ContractSet::load(temp.path()).unwrap().clauses[0].status(),
@@ -877,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn a_build_with_nothing_to_prove_is_built_and_a_failed_fake_build_is_simulated() {
+    fn finder_metadata_does_not_unbind_a_proof_but_a_port_edit_does() {
         let temp = prepared_example(
             "max",
             vec![Clause::candidate(
@@ -887,7 +938,58 @@ mod tests {
                 256,
             )],
         );
-        fs::remove_file(temp.path().join(CONTRACTS_FILE)).unwrap();
+        let mock = MockToolchain {
+            seen_modes: Arc::new(Mutex::new(Vec::new())),
+            response: BuildReportTemplate {
+                success: true,
+                log: String::new(),
+                real_proved: true,
+                build_id: "real-stage-5".into(),
+                checked: Some(Checked::Off),
+            },
+        };
+        prove_with_toolchain(
+            temp.path(),
+            WorkerKind::Local,
+            "worker",
+            &mock,
+            &ProveArgs { only: None },
+        )
+        .unwrap();
+        let status = || ContractSet::load(temp.path()).unwrap().clauses[0].status();
+        assert_eq!(status(), ClauseStatus::Proved);
+        let port = temp.path().join(WORKSPACE_DIR).join("port");
+        fs::write(port.join(".DS_Store"), "Bud1").unwrap();
+        fs::write(port.join("src/.DS_Store"), "Bud1").unwrap();
+        assert_eq!(status(), ClauseStatus::Proved);
+        fs::write(port.join("src/extra.rt"), "pub fn extra() {}\n").unwrap();
+        assert_eq!(status(), ClauseStatus::Accepted);
+    }
+
+    #[test]
+    fn a_build_with_nothing_to_prove_is_built_and_a_failed_fake_build_is_simulated() {
+        // A project that never had a contract: no contracts.toml and no clause in the port.
+        let temp = tempfile::tempdir().unwrap();
+        copy_dir_all(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/max"),
+            temp.path(),
+        );
+        let global = Global {
+            dir: Some(temp.path().to_path_buf()),
+            worker: None,
+            json: false,
+        };
+        assert_eq!(
+            scaffold::run(&global, &ScaffoldArgs { force: false }).unwrap(),
+            EXIT_PASS
+        );
+        assert!(!temp.path().join(CONTRACTS_FILE).exists());
+        let port =
+            fs::read_to_string(temp.path().join(WORKSPACE_DIR).join(scaffold::PORT_LIB)).unwrap();
+        assert!(
+            !port.contains("requires") && !port.contains("ensures"),
+            "{port}"
+        );
         let mock = |success: bool| MockToolchain {
             seen_modes: Arc::new(Mutex::new(Vec::new())),
             response: BuildReportTemplate {
@@ -1089,6 +1191,46 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_or_short_pin_exits_two_before_staging_in_every_command() {
+        let project = crate::selftest::Project::max().unwrap();
+        project.accept().unwrap();
+        let dir = project.path().to_str().unwrap();
+        // The Rattle root holds no module: staging would exit 3, so 2 means nothing was staged.
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let manifest =
+            fs::read_to_string(project.path().join(crate::manifest::MANIFEST_FILE)).unwrap();
+        for pin in ["", "rattle_rev = \"abcdef1\"\n", "rattle_rev = \"xyz\"\n"] {
+            fs::write(
+                project.path().join(crate::manifest::MANIFEST_FILE),
+                format!(
+                    "{manifest}\n[workers.box]\nkind = \"local\"\nrattle_root = \"{}\"\n{pin}",
+                    root.display()
+                ),
+            )
+            .unwrap();
+            for command in [
+                &["prove"][..],
+                &["gate", "--held-out", "4"],
+                &["compare", "--proved"],
+                &["doctor"],
+            ] {
+                let cli = Cli::try_parse_from(
+                    ["rattle-anything", "-C", dir, "--worker", "box"]
+                        .iter()
+                        .chain(command),
+                )
+                .unwrap();
+                assert_eq!(dispatch(&cli).unwrap(), EXIT_USAGE, "{pin:?} {command:?}");
+            }
+        }
+        // Unproved runs need no pin.
+        let cli = Cli::try_parse_from(["rattle-anything", "-C", dir, "--worker", "box", "compare"])
+            .unwrap();
+        assert_eq!(dispatch(&cli).unwrap(), EXIT_WORKER);
+    }
+
+    #[test]
     fn unavailable_worker_exits_three_and_checked_take_is_reported() {
         let temp = prepared_example(
             "max",
@@ -1105,7 +1247,7 @@ mod tests {
         let manifest_path = temp.path().join(crate::manifest::MANIFEST_FILE);
         let mut manifest_text = fs::read_to_string(&manifest_path).unwrap();
         manifest_text.push_str(
-            "\n[workers.unavailable]\nkind = \"local\"\nrattle_root = \"/nonexistent/rattle-root\"\nchecked = \"take\"\n",
+            "\n[workers.unavailable]\nkind = \"local\"\nrattle_root = \"/nonexistent/rattle-root\"\nchecked = \"take\"\nrattle_rev = \"0123456789abcdef0123456789abcdef01234567\"\n",
         );
         fs::write(&manifest_path, manifest_text).unwrap();
 
