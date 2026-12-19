@@ -252,8 +252,8 @@ pub fn gate_with(
     } else {
         BuildMode::Proved
     };
-    let recording = check_recording(dir, &manifest);
-    let (held_out, build) = check_held_out(dir, &manifest, &cases, args, mode, toolchain)?;
+    let (held_out, build, drift) = check_held_out(dir, &manifest, &cases, args, mode, toolchain)?;
+    let recording = check_recording(dir, &manifest, drift);
     let tables = check_tables(&cases, &inventory, &findings);
     let sources = check_sources(dir, &manifest, &inventory, &findings);
     let contracts = check_contracts(dir);
@@ -288,13 +288,20 @@ pub fn gate_with(
     })
 }
 
-fn check_recording(dir: &Path, manifest: &Manifest) -> Check {
+// `drift` names the first recorded input on which the original now answers differently.
+fn check_recording(dir: &Path, manifest: &Manifest, drift: Option<String>) -> Check {
     const NAME: &str = "recording";
     match record::check_lock(dir, manifest) {
-        Ok(stale) if stale.is_empty() => Check::pass(
-            NAME,
-            "lock matches cases, original, signature, driver and seed",
-        ),
+        Ok(stale) if stale.is_empty() => match drift {
+            None => Check::pass(
+                NAME,
+                "lock matches cases, original, signature, driver and seed",
+            ),
+            Some(drift) => Check::fail(
+                NAME,
+                format!("the original no longer gives the recorded answer: {drift}"),
+            ),
+        },
         Ok(stale) => Check::fail(
             NAME,
             format!(
@@ -320,7 +327,7 @@ fn check_held_out(
     args: &GateArgs,
     mode: BuildMode,
     toolchain: &dyn Toolchain,
-) -> Result<(Check, Build)> {
+) -> Result<(Check, Build, Option<String>)> {
     const NAME: &str = "held-out";
     let mut build = Build::default();
     let cases = match cases {
@@ -329,6 +336,7 @@ fn check_held_out(
             return Ok((
                 Check::fail(NAME, format!("cannot read the recording: {error:#}")),
                 build,
+                None,
             ));
         }
     };
@@ -357,9 +365,24 @@ fn check_held_out(
             return Ok((
                 Check::fail(NAME, format!("the original failed: {error:#}")),
                 build,
+                None,
             ));
         }
     };
+    // Fresh answers for recorded inputs must equal the recording, whatever the lock says.
+    let drift = cases
+        .iter()
+        .zip(&expected)
+        .find(|(recorded, fresh)| recorded.outcome != fresh.outcome)
+        .map(|(recorded, fresh)| {
+            format!(
+                "{}({}): recorded {}, now {}",
+                recorded.func,
+                wire_args(&recorded.args),
+                outcome_text(&recorded.outcome),
+                outcome_text(&fresh.outcome)
+            )
+        });
 
     let fail = |stage: &str, error: anyhow::Error| -> Result<Check> {
         if is_worker_unavailable(&error) {
@@ -375,11 +398,11 @@ fn check_held_out(
         .and_then(|dir| toolchain.stage(&dir.join(WORKSPACE_DIR)));
     let mut staged = match staged {
         Ok(staged) => staged,
-        Err(error) => return Ok((fail("staging the workspace", error)?, build)),
+        Err(error) => return Ok((fail("staging the workspace", error)?, build, drift)),
     };
     let report = match staged.build(mode) {
         Ok(report) => report,
-        Err(error) => return Ok((fail("building the harness", error)?, build)),
+        Err(error) => return Ok((fail("building the harness", error)?, build, drift)),
     };
     let success = report.success;
     let log = report.log.trim_end().to_owned();
@@ -388,11 +411,12 @@ fn check_held_out(
         return Ok((
             Check::fail(NAME, format!("harness build failed\n{log}")),
             build,
+            drift,
         ));
     }
     let results = match compare::replay(&*staged, sig, &expected) {
         Ok(results) => results,
-        Err(error) => return Ok((fail("replaying inputs", error)?, build)),
+        Err(error) => return Ok((fail("replaying inputs", error)?, build, drift)),
     };
     build.replayed = true;
 
@@ -406,13 +430,10 @@ fn check_held_out(
         held_out.len(),
     );
     let Some(mismatch) = results.iter().find(|result| !result.matches()) else {
-        return Ok((Check::pass(NAME, detail), build));
+        return Ok((Check::pass(NAME, detail), build, drift));
     };
     let case = mismatch.case;
-    let original = match &case.outcome {
-        OriginalOutcome::Ok(value) => format!("ok {value}"),
-        OriginalOutcome::Error(error) => format!("error {error:?}"),
-    };
+    let original = outcome_text(&case.outcome);
     let port = match mismatch.port {
         Outcome::Ok(value) => format!("ok {value}"),
         Outcome::Skip => "skip".into(),
@@ -425,7 +446,14 @@ fn check_held_out(
         case.func,
         wire_args(&case.args)
     ));
-    Ok((Check::fail(NAME, detail), build))
+    Ok((Check::fail(NAME, detail), build, drift))
+}
+
+fn outcome_text(outcome: &OriginalOutcome) -> String {
+    match outcome {
+        OriginalOutcome::Ok(value) => format!("ok {value}"),
+        OriginalOutcome::Error(error) => format!("error {error:?}"),
+    }
 }
 
 fn check_tables(
@@ -977,6 +1005,40 @@ mod tests {
         assert!(report.failed().is_empty());
         assert_eq!(report.report.verification, Verification::Simulated);
         assert_eq!(check(&report, "verdict").status, Status::Skip);
+    }
+
+    #[test]
+    fn recording_fails_when_the_original_no_longer_gives_a_recorded_answer() {
+        let project = accepted();
+        let dir = project.path();
+        let manifest = Manifest::load(dir).unwrap();
+        let mut cases = read_cases(&dir.join(CASES_FILE)).unwrap();
+        let edited = cases
+            .iter_mut()
+            .find(|case| case.outcome != OriginalOutcome::Ok(Value::UInt(0)))
+            .unwrap();
+        edited.outcome = OriginalOutcome::Ok(Value::UInt(0));
+        crate::model::write_cases(&dir.join(CASES_FILE), &cases).unwrap();
+        let lock = manifest::Lock::load(dir).unwrap();
+        manifest::Lock::for_cases(
+            &cases,
+            &fs::read(manifest.original_path(dir)).unwrap(),
+            &manifest.sig,
+            drivers::driver_bytes(manifest.lang),
+            lock.seed,
+        )
+        .unwrap()
+        .save(&dir.join(manifest::LOCK_FILE))
+        .unwrap();
+        let report = gate(dir, &args(true, Some(8)));
+        assert!(report.failed().contains(&"recording"), "{}", text(&report));
+        assert!(
+            check(&report, "recording")
+                .detail
+                .contains("no longer gives the recorded answer"),
+            "{}",
+            text(&report)
+        );
     }
 
     #[test]
