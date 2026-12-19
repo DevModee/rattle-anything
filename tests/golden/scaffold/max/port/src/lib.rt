@@ -1,0 +1,9 @@
+//! The Rattle port of `max`. This file is yours: scaffold never overwrites it,
+//! and `accept` only rewrites the clause lines below the signature.
+
+pub fn max(x: u8, y: u8) -> u8
+    ensures { result ≡ max x y }
+{
+    // UNVERIFIED: `panic!` in a plain Rattle library that depends only on core.
+    panic!("max is not ported yet")
+}

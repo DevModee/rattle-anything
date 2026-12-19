@@ -1,0 +1,9 @@
+//! The Rattle port of `div`. This file is yours: scaffold never overwrites it,
+//! and `accept` only rewrites the clause lines below the signature.
+
+pub fn div(x: u8, y: u8) -> u8
+    requires { y ≢ 0 }
+{
+    // UNVERIFIED: `panic!` in a plain Rattle library that depends only on core.
+    panic!("div is not ported yet")
+}
