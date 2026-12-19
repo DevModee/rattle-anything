@@ -8,6 +8,7 @@
 //! can refuse them outside `requires` and `ensures` clauses.
 
 use std::fmt;
+use std::ops::Range;
 
 /// What a token is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +210,22 @@ pub fn attributes(tokens: &[Token<'_>]) -> Vec<Attribute> {
         }
     }
     found
+}
+
+/// Every `use` item, from the `use` keyword through its `;`, as token index ranges.
+pub fn use_items(tokens: &[Token<'_>]) -> Vec<Range<usize>> {
+    tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| token.is_keyword("use"))
+        .map(|(start, _)| {
+            let end = tokens[start..]
+                .iter()
+                .position(|token| token.is_punct(";"))
+                .map_or(tokens.len(), |semicolon| start + semicolon + 1);
+            start..end
+        })
+        .collect()
 }
 
 /// The `requires` and `ensures` clauses between a `fn NAME(...)` and its body.
