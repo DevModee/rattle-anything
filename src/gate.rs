@@ -20,7 +20,7 @@ use crate::model::{
 use crate::report::{Behavior, NOT_PROVED, Report, Verification};
 use crate::scaffold::{self, WORKSPACE_DIR};
 use crate::toolchain::{self, BuildMode, BuildReport, Toolchain, WorkerUnavailable};
-use crate::{domain, drivers, infer, record};
+use crate::{domain, drivers, infer, prove, record};
 
 /// Names of the gate's checks, in the order they run.
 pub const CHECKS: [&str; 6] = [
@@ -230,6 +230,9 @@ pub fn gate_with(
     toolchain: &dyn Toolchain,
 ) -> Result<GateReport> {
     let manifest = Manifest::load(dir)?;
+    // Every check must describe the project that was built: it is fingerprinted now and
+    // again after the last check reads it.
+    let snapshot = prove::project_fingerprint(dir).ok();
     let cases = read_cases(&dir.join(CASES_FILE)).and_then(|cases| {
         for (index, case) in cases.iter().enumerate() {
             case.validate(&manifest.func, &manifest.sig)
@@ -259,8 +262,17 @@ pub fn gate_with(
     let (held_out, build, drift) = check_held_out(dir, &manifest, &cases, args, mode, toolchain)?;
     let recording = check_recording(dir, &manifest, drift);
     let tables = check_tables(&cases, &inventory, &findings);
-    let sources = check_sources(dir, &manifest, &inventory, &findings);
+    let mut sources = check_sources(dir, &manifest, &inventory, &findings);
     let contracts = check_contracts(dir, &manifest, cases.as_deref().unwrap_or_default());
+    if prove::project_fingerprint(dir).ok() != snapshot {
+        sources = Check::fail(
+            "sources",
+            format!(
+                "{CONTRACTS_FILE} or {WORKSPACE_DIR}/ changed while the gate ran, so the checks \
+                 and the build may describe different projects; rerun the gate"
+            ),
+        );
+    }
     let verdict = check_verdict(
         args.simulated,
         worker,
@@ -1076,6 +1088,56 @@ mod tests {
         assert_eq!(report.failed(), ["sources", "verdict"]);
         assert!(check(&report, "verdict").detail.contains("port sources"));
         assert_eq!(report.report.verification, Verification::Failed);
+    }
+
+    /// Adds a port file while the harness builds, as a concurrent edit would.
+    struct Editing(Mock);
+
+    struct EditingStage {
+        inner: Box<dyn Staged>,
+        file: PathBuf,
+    }
+
+    impl Toolchain for Editing {
+        fn stage(&self, workspace: &Path) -> Result<Box<dyn Staged>> {
+            Ok(Box::new(EditingStage {
+                inner: self.0.stage(workspace)?,
+                file: workspace.join("port/src/later.rt"),
+            }))
+        }
+    }
+
+    impl Staged for EditingStage {
+        fn build(&mut self, mode: BuildMode) -> Result<BuildReport> {
+            fs::write(&self.file, "pub fn later() -> u8 { 0 }\n")?;
+            self.inner.build(mode)
+        }
+
+        fn run_cases(&self, lines: &[String], result: ScalarType) -> Result<Vec<PortOutcome>> {
+            self.inner.run_cases(lines, result)
+        }
+    }
+
+    #[test]
+    fn nothing_is_proved_when_the_project_changes_while_the_gate_runs() {
+        let project = accepted();
+        let report = gate_with(
+            project.path(),
+            &args(false, Some(8)),
+            WorkerKind::Local,
+            &Editing(mock(true, false)),
+        )
+        .unwrap();
+        assert_eq!(report.failed(), ["sources", "verdict"], "{}", text(&report));
+        assert!(
+            check(&report, "sources")
+                .detail
+                .contains("changed while the gate ran"),
+            "{}",
+            text(&report)
+        );
+        assert_eq!(report.report.verification, Verification::Failed);
+        assert_eq!(report.report.behavior, Behavior::Fail);
     }
 
     #[test]
