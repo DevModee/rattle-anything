@@ -32,8 +32,26 @@ fi
 if test -n "$rattle_root" && test -f "$rattle_root/MODULE.bazel"; then
     revision=$(git -C "$rattle_root" rev-parse HEAD 2>/dev/null) || revision=
     printf 'revision\t%s\n' "$revision"
+    root=$(cd -- "$rattle_root" 2>/dev/null && pwd -P) || root=
+    top=$(git -C "$rattle_root" rev-parse --show-toplevel 2>/dev/null) || top=
+    if test -n "$top"; then
+        top=$(cd -- "$top" 2>/dev/null && pwd -P) || top=
+    fi
+    if test -z "$top" || test "$top" != "$root"; then
+        printf 'checkout\tnot the top of a Git checkout (top level: %s)\n' "${top:-none}"
+    elif changes=$(git -C "$rattle_root" status --porcelain --untracked-files=all 2>/dev/null); then
+        changes=$(printf '%s\n' "$changes" | grep -Ev '^(.. user\.bazelrc)?$' | head -n 5 | tr '\n' ' ')
+        if test -z "$changes"; then
+            printf 'checkout\tclean\n'
+        else
+            printf 'checkout\tmodified or untracked files: %s\n' "$changes"
+        fi
+    else
+        printf 'checkout\tgit status failed\n'
+    fi
 else
     printf 'revision\t\n'
+    printf 'checkout\t\n'
 fi"#;
 
 #[derive(Serialize)]
@@ -122,7 +140,8 @@ pub fn run(global: &Global, _args: &DoctorArgs) -> Result<i32> {
 /// Runs the doctor's worker checks before a proved build and returns the Rattle revision.
 ///
 /// A proved build needs `rattle_rev` set to the full commit hash of the checkout, and every
-/// check (x86-64 Linux with AVX2, RAM, Bazel, revision) to pass. Failed checks are reported
+/// check (x86-64 Linux with AVX2, RAM, Bazel, revision, a clean checkout whose top level is
+/// `rattle_root`) to pass. Failed checks are reported
 /// as [`WorkerUnavailable`].
 pub(crate) fn preflight(config: &WorkerConfig) -> Result<String> {
     let pin = config.proof_pin()?;
@@ -271,7 +290,25 @@ fn worker_checks(
             },
         ),
         Check::new("Rattle revision", revision_ok, revision_detail),
+        checkout_check(field("checkout")),
     ]
+}
+
+// The revision names the build inputs only for a clean checkout whose top level is
+// `rattle_root`: no modified or untracked file except `user.bazelrc`.
+fn checkout_check(checkout: &str) -> Check {
+    match checkout {
+        "clean" => Check::new("Rattle checkout", true, "clean Git checkout at rattle_root"),
+        "" => Check::new("Rattle checkout", false, "Rattle checkout unavailable"),
+        detail => Check::new(
+            "Rattle checkout",
+            false,
+            format!(
+                "{}; a proved build needs a clean checkout",
+                detail.trim_end()
+            ),
+        ),
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -320,6 +357,68 @@ mod tests {
     }
 
     #[test]
+    fn the_rattle_checkout_must_be_clean_and_rooted_at_rattle_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("rattle");
+        fs::create_dir(&root).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        fs::write(root.join("MODULE.bazel"), "module(name = 'rattle')\n").unwrap();
+        git(&["add", "MODULE.bazel"]);
+        git(&["commit", "-q", "-m", "init"]);
+        let checkout = |root: &Path| {
+            let mut config = WorkerConfig::new(WorkerKind::Local);
+            config.rattle_root = Some(root.to_owned());
+            let probe = capture(
+                Command::new("bash").args(["-c", &probe_script(&config)]),
+                Duration::from_secs(20),
+                None,
+            );
+            let checks = worker_checks(probe, &config, "local worker");
+            let check = checks
+                .into_iter()
+                .find(|check| check.name == "Rattle checkout")
+                .unwrap();
+            (check.ok, check.detail)
+        };
+        assert!(checkout(&root).0, "{}", checkout(&root).1);
+        fs::write(root.join("user.bazelrc"), "build --jobs=4\n").unwrap();
+        assert!(checkout(&root).0, "{}", checkout(&root).1);
+
+        fs::write(root.join("MODULE.bazel"), "module(name = 'other')\n").unwrap();
+        let (ok, detail) = checkout(&root);
+        assert!(!ok && detail.contains("M MODULE.bazel"), "{detail}");
+        git(&["checkout", "-q", "--", "MODULE.bazel"]);
+
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/MODULE.bazel"), "").unwrap();
+        let (ok, detail) = checkout(&root);
+        assert!(!ok && detail.contains("?? nested/MODULE.bazel"), "{detail}");
+        // A module below the top level reports its parent's HEAD, so it is refused.
+        let (ok, detail) = checkout(&root.join("nested"));
+        assert!(
+            !ok && detail.contains("not the top of a Git checkout"),
+            "{detail}"
+        );
+    }
+
+    #[test]
     fn mock_ssh_reports_each_worker_failure() {
         let temp = tempfile::tempdir().unwrap();
         let script = temp.path().join("mock ssh");
@@ -337,8 +436,10 @@ case "$W06_SSH_SCENARIO" in
   ram16) ram=16303000 ;;
   bazel) bazel= ;;
   revision) revision=badf00d1234567890abcdef1234567890abcdef1 ;;
+  dirty) checkout='modified or untracked files:  M MODULE.bazel ' ;;
 esac
-printf 'avx2\t%s\nram\t%s\nbazel\t%s\nrevision\t%s\n' "$avx2" "$ram" "$bazel" "$revision"
+printf 'avx2\t%s\nram\t%s\nbazel\t%s\nrevision\t%s\ncheckout\t%s\n' \
+  "$avx2" "$ram" "$bazel" "$revision" "${checkout:-clean}"
 "#,
         )
         .unwrap();
@@ -380,6 +481,12 @@ timeout_s = 1
                 EXIT_WORKER,
                 "Rattle revision",
                 "expected abcdef1234567890",
+            ),
+            (
+                "dirty",
+                EXIT_WORKER,
+                "Rattle checkout",
+                "M MODULE.bazel; a proved build needs a clean checkout",
             ),
         ] {
             let output = Command::new(std::env::current_exe().unwrap())
