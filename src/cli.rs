@@ -309,7 +309,8 @@ mod tests {
             &["infer"],
             &["accept", "--all"],
             &["prove"],
-            &["doctor"],
+            // Named, so a RATTLE_ANYTHING_WORKER=fake environment cannot make doctor pass.
+            &["--worker", "missing", "doctor"],
         ] {
             let cli = parse(args);
             assert_eq!(dispatch(&cli).unwrap(), EXIT_USAGE, "{args:?}");

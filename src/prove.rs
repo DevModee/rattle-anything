@@ -1013,11 +1013,12 @@ mod tests {
             )],
         );
 
-        // Configure a local worker pointing at a missing rattle_root -> WorkerUnavailable (exit 3).
+        // A local worker pointing at a missing rattle_root -> WorkerUnavailable (exit 3).
+        // It is named with --worker, which RATTLE_ANYTHING_WORKER cannot override.
         let manifest_path = temp.path().join(crate::manifest::MANIFEST_FILE);
         let mut manifest_text = fs::read_to_string(&manifest_path).unwrap();
         manifest_text.push_str(
-            "\n[worker]\nkind = \"local\"\nrattle_root = \"/nonexistent/rattle-root\"\nchecked = \"take\"\n",
+            "\n[workers.unavailable]\nkind = \"local\"\nrattle_root = \"/nonexistent/rattle-root\"\nchecked = \"take\"\n",
         );
         fs::write(&manifest_path, manifest_text).unwrap();
 
@@ -1025,6 +1026,8 @@ mod tests {
             "rattle-anything",
             "-C",
             temp.path().to_str().unwrap(),
+            "--worker",
+            "unavailable",
             "prove",
         ])
         .unwrap();
