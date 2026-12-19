@@ -262,11 +262,12 @@ pub fn prove_with_toolchain(
     };
 
     let mut honesty = Vec::new();
-    match verification {
-        Verification::Trial => honesty.push(TRIAL),
-        Verification::Simulated => honesty.push(SIMULATED),
-        Verification::Failed if worker_kind == WorkerKind::Fake => honesty.push(SIMULATED),
-        Verification::Proved | Verification::Failed => {}
+    if verification == Verification::Trial {
+        honesty.push(TRIAL);
+    }
+    // Only rustc runs on the fake, whatever the mode.
+    if worker_kind == WorkerKind::Fake {
+        honesty.push(SIMULATED);
     }
     honesty.push(NOT_PROVED);
 
@@ -668,12 +669,12 @@ mod tests {
             assert_eq!(report.verification, Verification::Trial, "{name}");
             assert_eq!(report.only.as_deref(), Some(prefix), "{name}");
             assert_eq!(report.proved_clauses, 0, "{name}");
-            assert_eq!(report.honesty, vec![TRIAL, NOT_PROVED], "{name}");
+            assert_eq!(report.honesty, vec![TRIAL, SIMULATED, NOT_PROVED], "{name}");
 
             let mut text = Vec::new();
             report.write(&mut text, false).unwrap();
             let text = String::from_utf8(text).unwrap();
-            assert!(text.contains(TRIAL), "{text}");
+            assert!(text.contains(TRIAL) && text.contains(SIMULATED), "{text}");
             assert!(text.contains(NOT_PROVED), "{text}");
             assert!(text.contains("verification: trial"), "{text}");
 
