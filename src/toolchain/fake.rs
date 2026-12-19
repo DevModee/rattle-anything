@@ -418,7 +418,8 @@ pub fn f(x: u8) -> u8
                 Outcome::Skip,
                 Outcome::Abort,
                 Outcome::Ok(Value::UInt(8)),
-                Outcome::Overflow,
+                // Arithmetic overflow panics, which a Rattle build turns into SIGILL.
+                Outcome::Abort,
                 Outcome::Ok(Value::UInt(10)),
             ]
         );

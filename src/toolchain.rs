@@ -677,9 +677,6 @@ impl Harness {
             "harness ended without a response ({status}): {}",
             stderr.trim()
         );
-        if matches!(runtime, Runtime::Fake) && code == Some(101) && arithmetic_panic(&stderr) {
-            return Ok(Outcome::Overflow);
-        }
         #[cfg(unix)]
         let signal = {
             use std::os::unix::process::ExitStatusExt;
@@ -701,28 +698,6 @@ impl Drop for Harness {
     fn drop(&mut self) {
         stop(&mut self.child);
     }
-}
-
-fn arithmetic_panic(stderr: &str) -> bool {
-    stderr.lines().any(|line| {
-        let Some(operation) = line
-            .strip_prefix("attempt to ")
-            .and_then(|line| line.strip_suffix(" with overflow"))
-        else {
-            return false;
-        };
-        matches!(
-            operation,
-            "add"
-                | "subtract"
-                | "multiply"
-                | "negate"
-                | "divide"
-                | "calculate the remainder"
-                | "shift left"
-                | "shift right"
-        )
-    })
 }
 
 // Lines follow `model::wire_args` and `Outcome::from_wire_line`: decimals and `true`/`false`.

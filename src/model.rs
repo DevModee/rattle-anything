@@ -357,9 +357,9 @@ pub enum Outcome {
     Ok(Value),
     /// The guard refused the arguments.
     Skip,
-    /// The port aborted (SIGILL).
+    /// The port panicked, including on arithmetic overflow (SIGILL).
     Abort,
-    /// The port trapped on overflow (SIGTRAP).
+    /// The port overflowed its stack (SIGTRAP).
     Overflow,
     /// The invocation exceeded its deadline.
     Timeout,

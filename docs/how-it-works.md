@@ -26,7 +26,7 @@ init -> record -> scaffold -> compare -> infer -> accept -> prove -> gate
 
 ## Outcome matrix
 
-The original gives `ok` or `error`. The port gives `ok`, `skip` (guard refused), `abort`, `overflow` or `timeout`.
+The original gives `ok` or `error`. The port gives `ok`, `skip` (guard refused), `abort` (a panic, arithmetic overflow included: SIGILL), `overflow` (a stack overflow: SIGTRAP) or `timeout`.
 
 - An `ok` matches an equal `ok`.
 - An `error` matches `skip` or `abort`.
