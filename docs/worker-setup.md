@@ -49,7 +49,7 @@ Paths must be absolute, match `[A-Za-z0-9._/-]` and contain no `..`; staged path
 
 ### Build caches
 
-Every staged build gets a fresh Bazel output base, deleted with the stage, but they all share one Bazel disk cache under `workdir` (`rattle-anything-disk-cache`), so AnTT's compilation and the checks of Rattle's logic and standard library are paid once per worker; later builds still start a Bazel server and analyze. A trial (`prove --only`) also keeps AnTT's cache for each project in `workdir/rattle-anything-dev-state/dev-<project>/`, created `0700` and passed to Rattle's `.dev` target as `RATTLE_DEV_STATE`, so later trials skip what has not changed. No build reads that cache, so no verdict rests on it.
+Every staged build gets a fresh Bazel output base, deleted with the stage, but they all share one Bazel disk cache under `workdir` (`rattle-anything-disk-cache`), so AnTT's compilation and the checks of Rattle's logic and standard library are paid once per worker; later builds still start a new Bazel process (`bazel --batch`, with no server kept between builds) and analyze. A trial (`prove --only`) also keeps AnTT's cache for each project in `workdir/rattle-anything-dev-state/dev-<project>/`, created `0700` and passed to Rattle's `.dev` target as `RATTLE_DEV_STATE`, so later trials skip what has not changed. No build reads that cache, so no verdict rests on it.
 
 To warm a new worker before the first real build, run any proved build, for example `rattle-anything prove` on the `examples/max` copy that `scripts/worker/demo-real.sh` makes.
 
@@ -95,7 +95,7 @@ A build is the port's failure only when Bazel exits 1, a failed target. Any othe
 
 ### Sizes
 
-Rattle's README asks for x86-64 Linux with AVX2 (the scripts and `doctor` check all of x86-64-v3), about 10 GB of disk, 16 GiB of RAM to run builds, and 32 GiB with about 4-6 hours on 12 cores to bootstrap the compiler. Pick an x86 server type (not Arm) with at least 32 GB of RAM for a bootstrap, or 16 GB when you restore a saved compiler; the smallest disk of such types is enough. More cores help less than you might expect: much of the bootstrap runs one step at a time, and Rattle's bootstrap runs at most `MemAvailable / 4.3 GB` parallel jobs, so RAM rather than cores sets its parallelism. One step needs about 17 GB by itself, so below 48 GiB of RAM the script adds a 16 GiB swapfile (`SWAP_GB`; 0 turns it off). Check current prices and availability in the Hetzner Console; they are not recorded here because they change.
+Rattle's README asks for x86-64 Linux with AVX2 (the scripts and `doctor` check all of x86-64-v3), about 10 GB of disk, 16 GiB of RAM to run builds, and 32 GiB with about 4-6 hours on 12 cores to bootstrap the compiler. Pick an x86 server type (not Arm) with at least 32 GB of RAM for a bootstrap, or 16 GB when you restore a saved compiler; the smallest disk of such types is enough. The server needs a public IPv4 address: the scripts clone from and download through github.com, which has no IPv6 address. More cores help less than you might expect, and memory limits them: Rattle's bootstrap runs stage 1 at most `MemAvailable / 4.3 GB` jobs at a time, while stage 2 is not capped by memory and its optimizing steps run up to one job per core. For a bootstrap, 8 to 12 vCPU with 32 GB, or 16 vCPU with 64 GB, keep cores and memory in step. One step needs about 17 GB by itself, so below 48 GiB of RAM the script adds a 16 GiB swapfile (`SWAP_GB`; 0 turns it off). Check current prices and availability in the Hetzner Console; they are not recorded here because they change.
 
 ### 1. Prepare the user data
 
@@ -109,7 +109,7 @@ This puts your public key on the `ssh_authorized_keys` line of `hetzner-cloud-in
 
 ### 2. Create the server
 
-In the Hetzner Console: add a server, choose a location, the Ubuntu 24.04 image and an x86 type as above, optionally your SSH key for `root` (only needed to restart the service by hand), and paste `user-data.yaml` under "Cloud config". With the `hcloud` CLI:
+In the Hetzner Console: add a server, choose a location, the Ubuntu 24.04 image and an x86 type as above, keep the public IPv4 address, select your SSH key for `root`, and paste `user-data.yaml` under "Cloud config". The `root` key is required: `rattle` has no sudo and password logins are off, so root is the only way to rerun the setup if it fails. With the `hcloud` CLI:
 
 ```sh
 hcloud server create --name rattle-worker --image ubuntu-24.04 --type <TYPE> --location <LOCATION> \
@@ -120,31 +120,41 @@ Billing starts now and runs until the server is deleted.
 
 ### 3. Wait for `bootstrap.DONE`
 
-```sh
-ssh rattle@<SERVER_IP> 'ls bootstrap.*; tail -n 20 bootstrap.log'
-```
-
-The first login asks you to accept the server's host key. The service survives ssh disconnects and reboots, and a bootstrap can print nothing for an hour. When it ends, `~/bootstrap.DONE` holds the Rattle revision, the compiler's sha256, how it got the compiler (`bootstrapped`, `restored` or `kept`) and the seconds each phase took. On failure, `~/bootstrap.FAILED` names the phase; read `~/bootstrap.log`, and as root `/var/log/cloud-init-output.log`. A failed preflight (CPU features, RAM, a key still reading `<SSH_PUBLIC_KEY>`) needs another server. After fixing anything else, `ssh root@<SERVER_IP> systemctl start rattle-bootstrap.service` runs the user part again; a bootstrap always starts over, since Rattle's `bootstrap.sh` deletes its stages first.
-
-The first build is Rattle's own smoke test, `echo hello | bazel run //tests/programs/cat` in `rattle_root`, which checks the logic and standard library and proves and runs a program. It runs with `--lockfile_mode=error`: it reads Rattle's checked-in `MODULE.bazel.lock` as upstream's command does, but fails instead of rewriting it, so the checkout stays clean. Its cache is not shared with rattle-anything's staged workspaces, so the demo's first `compare` and `prove` still compile AnTT and check the logic once more; the demo profile allows two hours per build for that.
-
-### 4. Save the compiler
-
-```sh
-scripts/worker/save-compiler.sh rattle@<SERVER_IP> ~/rattle-compilers
-```
-
-It writes `rattle-<REV>` and `rattle-<REV>.sha256` after checking the copy against the sha256 in `bootstrap.DONE`. Rattle trusts a given compiler as it is, so keep it where only you can change it.
-
-### 5. Run the demo
-
-The evidence names the host exactly as you pass it, so give the server an alias in `~/.ssh/config` first:
+Give the server an alias in `~/.ssh/config`, which the later steps use and which keeps its address out of the demo's evidence:
 
 ```
 Host rattle-worker
     HostName <SERVER_IP>
     User rattle
 ```
+
+```sh
+ssh rattle-worker 'ls bootstrap.*; tail -n 20 bootstrap.log'
+```
+
+The first login asks you to accept the server's host key. Setup runs in two parts. At first boot, cloud-init runs the system part as root (checks, swapfile, Bazelisk, rustup, the clone), whose output is in `/var/log/cloud-init-output.log`; it ends by starting `rattle-bootstrap.service`, which runs the user part as `rattle` and writes `~/bootstrap.log`. The service survives ssh disconnects and starts again after a reboot, and a bootstrap can print nothing for an hour. When it ends, `~/bootstrap.DONE` holds the Rattle revision, the compiler's sha256, how it got the compiler (`bootstrapped`, `restored` or `kept`) and the seconds each phase took.
+
+On failure, `~/bootstrap.FAILED` names the part (`system` or `user`), the phase and the log to read. A failed preflight (CPU features, RAM, no key for `rattle`) needs another server. After fixing anything else, rerun the setup as root:
+
+```sh
+ssh root@<SERVER_IP> /usr/local/bin/bootstrap-rattle.sh system
+```
+
+It skips the steps already done, so it is the one command for either part: it finishes a system part that failed or was cut short by a reboot (cloud-init runs it only at first boot, and there is no service until it ends), then starts the service, which returns at once and reruns the user part. A bootstrap always starts over from stage 1, since Rattle's `bootstrap.sh` deletes its stages first; that includes a reboot during the compilation. A compiler that finished is kept, as long as `RATTLE_REV` is unchanged.
+
+The first build is Rattle's own smoke test, `echo hello | bazel run //tests/programs/cat` in `rattle_root`, which checks the logic and standard library and proves and runs a program. It runs with `--lockfile_mode=error`: it reads Rattle's checked-in `MODULE.bazel.lock` as upstream's command does, but fails instead of rewriting it, so the checkout stays clean. Its cache is not shared with rattle-anything's staged workspaces, so the demo's first `compare` and `prove` still compile AnTT and check the logic once more; the demo profile allows two hours per build for that.
+
+### 4. Save the compiler
+
+```sh
+scripts/worker/save-compiler.sh rattle-worker ~/rattle-compilers
+```
+
+It writes `rattle-<REV>` and `rattle-<REV>.sha256` after checking the copy against the sha256 in `bootstrap.DONE`; run again after an interruption, it checks the copy it saved and writes the `.sha256`. Rattle trusts a given compiler as it is, so keep it where only you can change it.
+
+### 5. Run the demo
+
+The evidence names the host exactly as you pass it, so use the alias from step 3:
 
 ```sh
 scripts/worker/demo-real.sh --out /tmp/rattle-real-demo rattle-worker
@@ -189,7 +199,7 @@ RATTLE_COMPILER_URL=<an https URL you control>   # or leave empty and copy the f
 With no URL, copy the file within `RESTORE_WAIT_S` seconds (two hours by default) of creating the server:
 
 ```sh
-scp ~/rattle-compilers/rattle-<REV> rattle@<SERVER_IP>:restore/rattle
+scp ~/rattle-compilers/rattle-<REV> rattle-worker:restore/rattle
 ```
 
-The service waits until a file with that sha256 is there, installs it as `build/rattle`, and goes on with the first build. A restore needs 16 GB of RAM and no swapfile, and its `bootstrap.DONE` says `compiler=restored`.
+With a URL, a download that does not have that sha256 fails the setup at once. Without one, the service waits until a file with that sha256 is there. Either way it installs it as `build/rattle` and goes on with the first build. A restore needs 16 GB of RAM and no swapfile, and its `bootstrap.DONE` says `compiler=restored`.

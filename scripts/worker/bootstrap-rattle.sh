@@ -151,8 +151,9 @@ preflight() {
     say "preflight ok: x86-64-v3, MemTotal $((ram / 1024)) MiB, $(nproc) cores"
 }
 
-# Upstream runs at most MemAvailable / 4.3 GB jobs at once, which swap does not change, but one
-# step needs about 17 GB by itself; a swapfile keeps a 32 GB machine from killing it.
+# Upstream caps only stage 1 at MemAvailable / 4.3 GB parallel jobs, which swap does not change;
+# stage 2 is not capped by memory, and its optimizing steps run up to one job per core. One step
+# needs about 17 GB by itself, so a swapfile keeps a 32 GB machine from killing it.
 add_swap() {
     local ram
     ram=$(awk '/^MemTotal:/ { print $2; exit }' "$MEMINFO")
