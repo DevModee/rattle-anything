@@ -132,8 +132,6 @@ pub fn init(global: &Global, args: &InitArgs) -> Result<i32> {
     let dir = global
         .dir
         .as_deref()
-        // The lead-owned CLI currently uses the same Clap ID for both directories.
-        .filter(|base| *base != args.dir)
         .map_or_else(|| args.dir.clone(), |base| base.join(&args.dir));
     let path = manifest.create(&dir)?;
     if global.json {
@@ -418,6 +416,35 @@ mod tests {
                 .is_some_and(|e| e.kind() == ErrorKind::AlreadyExists)
         }));
         assert_eq!(fs::read_to_string(path).unwrap(), text);
+    }
+
+    #[test]
+    fn init_places_directory_under_global_dir_in_either_order() {
+        for global_first in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().join("base");
+            let base = base.to_str().unwrap();
+            let mut args = vec!["rattle-anything"];
+            if global_first {
+                args.extend(["-C", base, "init", "base"]);
+            } else {
+                args.extend(["init", "base", "-C", base]);
+            }
+            args.extend([
+                "--lang",
+                "python",
+                "--file",
+                "o.py",
+                "--fn",
+                "max",
+                "--sig",
+                "(x: u8, y: u8) -> u8",
+            ]);
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(dispatch(&cli).unwrap(), EXIT_PASS);
+            assert!(temp.path().join("base/base").join(MANIFEST_FILE).is_file());
+            assert!(!temp.path().join("base").join(MANIFEST_FILE).exists());
+        }
     }
 
     #[test]

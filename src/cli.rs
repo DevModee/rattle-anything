@@ -76,6 +76,7 @@ pub enum Lang {
 #[derive(Args, Debug)]
 pub struct InitArgs {
     /// Directory to initialise.
+    #[arg(id = "init_dir", value_name = "DIR")]
     pub dir: PathBuf,
     #[arg(long, value_enum)]
     pub lang: Option<Lang>,
