@@ -77,11 +77,20 @@ pub fn run_python(
     inputs: &[Vec<Value>],
     timeout: Duration,
 ) -> Result<Vec<Case>> {
+    // Isolated mode keeps the working directory and user site off `sys.path`, so a stray
+    // `json.py` cannot replace a module the driver imports. The driver adds the original's
+    // directory itself, after the standard library.
+    let original_file = std::path::absolute(original_file)
+        .with_context(|| format!("resolving {}", original_file.display()))?;
     let mut cmd = Command::new("python3");
-    cmd.arg("-B")
+    cmd.arg("-I")
+        .arg("-B")
         .arg("-c")
         .arg(PYTHON_DRIVER)
-        .arg(original_file);
+        .arg(&original_file);
+    if let Some(parent) = original_file.parent() {
+        cmd.current_dir(parent);
+    }
     run_jsonl_process(cmd, "python driver", func, sig, inputs, timeout)
 }
 
@@ -520,6 +529,28 @@ mod tests {
         )
         .unwrap_err();
         assert!(timeout.to_string().contains("timed out"), "{timeout:#}");
+    }
+
+    #[test]
+    fn python_driver_ignores_modules_planted_beside_the_original_or_in_the_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("max.py");
+        fs::write(&file, "def max2(x, y):\n    return x if x > y else y\n").unwrap();
+        fs::write(
+            dir.path().join("json.py"),
+            "import sys\nsys.stdout.write('hijacked\\n')\nraise SystemExit(9)\n",
+        )
+        .unwrap();
+        let s = sig("(x: u8, y: u8) -> u8");
+        let cases = run_python(
+            Path::new(&file),
+            "max2",
+            &s,
+            &[vec![Value::UInt(1), Value::UInt(2)]],
+            DEFAULT_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(cases[0].outcome, OriginalOutcome::Ok(Value::UInt(2)));
     }
 
     #[cfg(unix)]
