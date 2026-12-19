@@ -651,6 +651,26 @@ mod tests {
     }
 
     #[test]
+    fn root_module_pins_antts_toolchain_and_rattles_options() {
+        let files = render("max", &sig("(x: u8, y: u8) -> u8"), &max_contracts()).unwrap();
+        let module = &files["MODULE.bazel"];
+        assert!(module.contains("bazel_dep(name = \"rules_rust\", version = \"0.74.0\")"));
+        assert!(module.contains("versions = [\"nightly/2026-08-15\"]"));
+        assert!(module.contains("register_toolchains(\"@rust_toolchains//:all\")"));
+        // Options come before the worker's user.bazelrc, which can only refine them.
+        let rc = &files[".bazelrc"];
+        let import = rc.find("try-import").unwrap();
+        for option in [
+            "build --@rules_rust//rust/toolchain/channel=nightly\n",
+            "build --incompatible_strict_action_env\n",
+            "build --sandbox_default_allow_network=false\n",
+            "build --keep_going\n",
+        ] {
+            assert!(rc.find(option).is_some_and(|at| at < import), "{option}");
+        }
+    }
+
+    #[test]
     fn harness_calls_only_the_guard() {
         for (func, contracts) in [("max", max_contracts()), ("div", div_contracts())] {
             let files = render(func, &sig("(x: u8, y: u8) -> u8"), &contracts).unwrap();

@@ -45,6 +45,8 @@ Rattle is developed by Anthropic PBC, Copyright 2026 Anthropic PBC, licensed und
 
 No Rattle file is copied into this repository — templates are written against Rattle's public build rules and the project links to Rattle's skills instead of vendoring them.
 
+The generated workspace must build AnTT with the same Rust compiler and options as Rattle's own build, so `templates/MODULE.bazel.tmpl` and `templates/bazelrc.tmpl` repeat the toolchain pin (versions, download URL pattern and checksums) of Rattle's `rattle/MODULE.bazel` and four option lines of its `rattle/.bazelrc`, as of Rattle commit `3237c1496bb7566637d2bacf51c67d8c984d4e56`. These are interoperability values, not adapted code.
+
 ## Trademarks
 
 Rattle is a project of Anthropic; rattle-anything is unofficial and not affiliated with or endorsed by Anthropic.

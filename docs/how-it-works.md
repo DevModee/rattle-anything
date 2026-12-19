@@ -18,7 +18,7 @@ init -> record -> scaffold -> compare -> infer -> accept -> prove -> gate
 
 ## Workspace
 
-`rattle/` holds `MODULE.bazel`, `.bazelrc`, `.bazelversion` and three crates:
+`rattle/` holds `MODULE.bazel`, `.bazelrc`, `.bazelversion` and three crates. Bazel reads toolchain registrations and `.bazelrc` options only from the root module, so `MODULE.bazel` registers the nightly Rust toolchain that Rattle's own `MODULE.bazel` pins for AnTT, and `.bazelrc` repeats the options of Rattle's (`channel=nightly`, `--incompatible_strict_action_env`, no network in the sandbox, `--keep_going`, so a failing build still reports every open goal). Both repeat Rattle at the revision the scripts in `scripts/worker/` pin; Rattle itself checks such an outside root only with `bazel build --nobuild`.
 
 - `port/` is yours: `src/**/*.rt`, `specs/**/*.antt`, `proofs/**/*.antt`.
 - `guard/` is generated: a wrapper per function that tests the accepted `requires` and returns `None` when it does not hold.
