@@ -90,6 +90,40 @@ impl Check {
     }
 }
 
+/// The seed of the held-out sample and whether `--held-out-seed` fixed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct HeldOutSeed {
+    /// The seed the sample was drawn with.
+    pub seed: u64,
+    /// True when `--held-out-seed` chose it, false when it was random.
+    pub fixed: bool,
+}
+
+impl HeldOutSeed {
+    fn new(args: &GateArgs) -> Self {
+        // A fixed default seed would let a port learn the held-out sample; the seed is printed.
+        match args.held_out_seed {
+            Some(seed) => Self { seed, fixed: true },
+            None => Self {
+                seed: domain::random_seed(),
+                fixed: false,
+            },
+        }
+    }
+}
+
+impl fmt::Display for HeldOutSeed {
+    /// Formats as `seed N (fixed by --held-out-seed)` or `seed N (random)`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let origin = if self.fixed {
+            "fixed by --held-out-seed"
+        } else {
+            "random"
+        };
+        write!(f, "seed {} ({origin})", self.seed)
+    }
+}
+
 /// Every check in order plus the two statuses.
 #[derive(Debug, Clone)]
 pub struct GateReport {
@@ -97,6 +131,8 @@ pub struct GateReport {
     pub checks: Vec<Check>,
     /// Behavior and verification statuses.
     pub report: Report,
+    /// The held-out sample's seed, printed in JSON as `held_out_seed`.
+    pub held_out_seed: HeldOutSeed,
 }
 
 impl GateReport {
@@ -125,6 +161,7 @@ impl GateReport {
             self.report.write(&mut bytes, true)?;
             let mut data: serde_json::Value = serde_json::from_slice(&bytes)?;
             data["checks"] = json!(self.checks);
+            data["held_out_seed"] = json!(self.held_out_seed);
             writeln!(writer, "{data}")?;
         } else {
             for check in &self.checks {
@@ -259,7 +296,9 @@ pub fn gate_with(
     } else {
         BuildMode::Proved
     };
-    let (held_out, build, drift) = check_held_out(dir, &manifest, &cases, args, mode, toolchain)?;
+    let seed = HeldOutSeed::new(args);
+    let (held_out, build, drift) =
+        check_held_out(dir, &manifest, &cases, args, seed, mode, toolchain)?;
     let recording = check_recording(dir, &manifest, drift);
     let tables = check_tables(&cases, &inventory, &findings);
     let mut sources = check_sources(dir, &manifest, &inventory, &findings);
@@ -301,6 +340,7 @@ pub fn gate_with(
     Ok(GateReport {
         checks: vec![recording, held_out, tables, sources, contracts, verdict],
         report,
+        held_out_seed: seed,
     })
 }
 
@@ -341,16 +381,20 @@ fn check_held_out(
     manifest: &Manifest,
     cases: &Result<Vec<Case>>,
     args: &GateArgs,
+    seed: HeldOutSeed,
     mode: BuildMode,
     toolchain: &dyn Toolchain,
 ) -> Result<(Check, Build, Option<String>)> {
     const NAME: &str = "held-out";
+    // Every failure keeps the seed, so the run can be repeated.
+    let repeat = format!("{seed}; repeat with --held-out-seed {}", seed.seed);
+    let failed = |detail: String| Check::fail(NAME, format!("{detail}\n{repeat}"));
     let mut build = Build::default();
     let cases = match cases {
         Ok(cases) => cases,
         Err(error) => {
             return Ok((
-                Check::fail(NAME, format!("cannot read the recording: {error:#}")),
+                failed(format!("cannot read the recording: {error:#}")),
                 build,
                 None,
             ));
@@ -360,14 +404,15 @@ fn check_held_out(
     let limit = args
         .held_out
         .map(|count| usize::try_from(count).unwrap_or(usize::MAX));
-    // A fixed default seed would let a port learn the held-out sample; the seed is printed.
-    let seed = args.held_out_seed.unwrap_or_else(domain::random_seed);
-    let unseen = domain::held_out(sig, cases, limit, seed);
+    let unseen = domain::held_out(sig, cases, limit, seed.seed);
     let scope = match domain::domain_size(sig) {
         Some(size) if size == (cases.len() + unseen.len()) as u128 => {
             "every input in the domain".to_owned()
         }
-        _ => format!("seed {seed}, boundaries and ±1; repeat with --held-out-seed {seed}"),
+        _ => format!(
+            "{seed}, boundaries and ±1; repeat with --held-out-seed {}",
+            seed.seed
+        ),
     };
     // Recorded inputs are evaluated again so a matching port is checked on the whole sample.
     let inputs: Vec<_> = cases
@@ -379,7 +424,7 @@ fn check_held_out(
         Ok(expected) => expected,
         Err(error) => {
             return Ok((
-                Check::fail(NAME, format!("the original failed: {error:#}")),
+                failed(format!("the original failed: {error:#}")),
                 build,
                 None,
             ));
@@ -404,7 +449,7 @@ fn check_held_out(
         if is_worker_unavailable(&error) {
             Err(error)
         } else {
-            Ok(Check::fail(NAME, format!("{stage}: {error:#}")))
+            Ok(failed(format!("{stage}: {error:#}")))
         }
     };
     // The toolchain refuses `..` in workspace paths, so a relative `-C ../proj` is resolved first.
@@ -425,7 +470,7 @@ fn check_held_out(
     build.report = Some(report);
     if !success {
         return Ok((
-            Check::fail(NAME, format!("harness build failed\n{log}")),
+            Check::fail(NAME, format!("harness build failed\n{repeat}\n{log}")),
             build,
             drift,
         ));
@@ -759,7 +804,9 @@ fn is_user_glob(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashSet;
+    use std::rc::Rc;
 
     use super::*;
     use crate::manifest::{Checked, WorkerConfig};
@@ -902,12 +949,15 @@ mod tests {
         proved: bool,
         replay_fails: bool,
         built: Cell<usize>,
+        /// Every input line replayed, in order.
+        replayed: Rc<RefCell<Vec<String>>>,
     }
 
     struct MockStage {
         proved: bool,
         replay_fails: bool,
         mode: Option<BuildMode>,
+        replayed: Rc<RefCell<Vec<String>>>,
     }
 
     impl Toolchain for Mock {
@@ -917,6 +967,7 @@ mod tests {
                 proved: self.proved,
                 replay_fails: self.replay_fails,
                 mode: None,
+                replayed: Rc::clone(&self.replayed),
             }))
         }
     }
@@ -939,6 +990,7 @@ mod tests {
         fn run_cases(&self, lines: &[String], result: ScalarType) -> Result<Vec<PortOutcome>> {
             assert_eq!(result, ScalarType::U8);
             anyhow::ensure!(!self.replay_fails, "harness response garbled");
+            self.replayed.borrow_mut().extend_from_slice(lines);
             Ok(lines
                 .iter()
                 .map(|line| {
@@ -958,6 +1010,7 @@ mod tests {
             proved,
             replay_fails,
             built: Cell::new(0),
+            replayed: Rc::default(),
         }
     }
 
@@ -1157,15 +1210,61 @@ mod tests {
     #[test]
     fn held_out_flags_limit_and_seed_the_sample() {
         let project = accepted();
-        let mut limited = args(true, Some(10));
-        limited.held_out_seed = Some(7);
-        let report = gate(project.path(), &limited);
+        let recorded: Vec<String> = read_cases(&project.path().join(CASES_FILE))
+            .unwrap()
+            .iter()
+            .map(|case| wire_args(&case.args))
+            .collect();
+        // The held-out inputs one simulated gate replays after the recorded ones.
+        let sample = |seed: Option<u64>| {
+            let toolchain = mock(false, false);
+            let mut limited = args(true, Some(10));
+            limited.held_out_seed = seed;
+            let report =
+                gate_with(project.path(), &limited, WorkerKind::Local, &toolchain).unwrap();
+            assert!(report.failed().is_empty(), "{}", text(&report));
+            let lines = toolchain.replayed.borrow().clone();
+            assert_eq!(lines[..recorded.len()], recorded[..]);
+            (report, lines[recorded.len()..].to_vec())
+        };
+
+        let (report, held_out) = sample(Some(7));
+        assert_eq!(held_out.len(), 10);
         let detail = &check(&report, "held-out").detail;
         assert!(
             detail.starts_with("256/256 recorded and 10/10 held-out inputs match"),
             "{detail}"
         );
-        assert!(detail.contains("seed 7"), "{detail}");
+        assert!(
+            detail.contains("seed 7 (fixed by --held-out-seed)"),
+            "{detail}"
+        );
+        // A fixed seed replays the same inputs, none of them recorded; another seed differs.
+        assert_eq!(sample(Some(7)).1, held_out);
+        let recorded: HashSet<_> = recorded.iter().collect();
+        assert!(held_out.iter().all(|line| !recorded.contains(line)));
+        assert_ne!(sample(Some(8)).1, held_out);
+
+        let mut bytes = Vec::new();
+        report.write(&mut bytes, true).unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["held_out_seed"], json!({"seed": 7, "fixed": true}));
+
+        let (random, _) = sample(None);
+        assert!(!random.held_out_seed.fixed);
+        let shown = format!("seed {} (random)", random.held_out_seed.seed);
+        assert!(check(&random, "held-out").detail.contains(&shown));
+
+        // A failed replay still names the seed to repeat it with.
+        let mut fixed = args(false, Some(10));
+        fixed.held_out_seed = Some(7);
+        let failed =
+            gate_with(project.path(), &fixed, WorkerKind::Local, &mock(true, true)).unwrap();
+        let detail = &check(&failed, "held-out").detail;
+        assert!(
+            detail.contains("seed 7 (fixed by --held-out-seed); repeat with --held-out-seed 7"),
+            "{detail}"
+        );
     }
 
     #[test]
