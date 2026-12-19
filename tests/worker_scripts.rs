@@ -112,10 +112,21 @@ fn worker_files_carry_no_personal_data() {
     for path in worker_files() {
         let text = fs::read_to_string(&path).unwrap();
         let name = Path::new(&path).display();
-        for key in ["ssh-ed25519 AAAA", "ssh-rsa AAAA", "ecdsa-sha2"] {
+        for key in [
+            "ssh-ed25519 AAAA",
+            "ssh-rsa AAAA",
+            "ecdsa-sha2-nistp256 AAAA",
+        ] {
             assert!(!text.contains(key), "{name} holds a public key");
         }
         for word in text.split(|c: char| c.is_whitespace() || "\"'(),;<>[]{}=".contains(c)) {
+            // The base64 body of a public key.
+            let key = word.len() >= 60
+                && word.starts_with("AAAA")
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b));
+            assert!(!key, "{name} holds a public key");
             let parts: Vec<&str> = word.split('.').collect();
             let address = parts.len() == 4
                 && parts
@@ -129,5 +140,151 @@ fn worker_files_carry_no_personal_data() {
                 );
             }
         }
+    }
+}
+
+/// Runs `snippet` in bash after sourcing `script`, which then only defines its functions.
+fn sourced(script: &Path, snippet: &str, envs: &[(&str, &Path)]) -> std::process::Output {
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(format!(". \"$BOOTSTRAP\"\n{snippet}"))
+        .env("BOOTSTRAP", script)
+        .env("RATTLE_ENV_FILE", "/nonexistent/rattle-worker.env");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().unwrap()
+}
+
+/// The shell command that docs/worker-setup.md gives for rendering the user data.
+fn documented_render_command() -> String {
+    let docs = read("docs/worker-setup.md");
+    let lines: Vec<&str> = docs
+        .lines()
+        .filter(|line| line.starts_with("scripts/worker/user-data.sh "))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    lines[0].to_owned()
+}
+
+fn keygen(path: &Path, comment: &str) -> String {
+    let status = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", comment, "-f"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut public = path.as_os_str().to_owned();
+    public.push(".pub");
+    fs::read_to_string(public).unwrap().trim_end().to_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn the_documented_user_data_command_changes_only_the_key_line() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::os::unix::fs::symlink(repo().join("scripts"), dir.join("scripts")).unwrap();
+    let home = dir.join("home");
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    // A comment with every character that broke the old sed command, and a YAML quote.
+    let key = keygen(
+        &home.join(".ssh/id_ed25519"),
+        r#"probe & | \ $HOME ` " ' # : end"#,
+    );
+    let command = documented_render_command();
+    let render = || {
+        Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .current_dir(dir)
+            .env("HOME", &home)
+            .output()
+            .unwrap()
+    };
+    let output = render();
+    assert!(output.status.success(), "{output:?}");
+
+    let original = read("scripts/worker/hetzner-cloud-init.yaml");
+    let rendered = fs::read_to_string(dir.join("user-data.yaml")).unwrap();
+    let before: Vec<&str> = original.lines().collect();
+    let after: Vec<&str> = rendered.lines().collect();
+    assert_eq!(before.len(), after.len());
+    let changed: Vec<usize> = (0..before.len())
+        .filter(|&i| before[i] != after[i])
+        .collect();
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert_eq!(before[changed[0]], "      - <SSH_PUBLIC_KEY>");
+    let quoted = after[changed[0]]
+        .strip_prefix("      - '")
+        .and_then(|rest| rest.strip_suffix('\''))
+        .unwrap();
+    assert_eq!(quoted.replace("''", "'"), key);
+    assert!(original.ends_with('\n') && rendered.ends_with('\n'));
+
+    // The script inside is untouched, so its check still sees the key cloud-init installs,
+    // and still refuses the placeholder.
+    let script = embedded(&rendered, "/usr/local/bin/bootstrap-rattle.sh");
+    assert!(script == read("scripts/worker/bootstrap-rattle.sh"));
+    let installed = dir.join("bootstrap-rattle.sh");
+    fs::write(&installed, script).unwrap();
+    let worker = dir.join("worker");
+    fs::create_dir_all(worker.join(".ssh")).unwrap();
+    for (keys, ok) in [
+        (format!("{key}\n"), true),
+        ("<SSH_PUBLIC_KEY>\n".to_owned(), false),
+        ("\n".to_owned(), false),
+    ] {
+        fs::write(worker.join(".ssh/authorized_keys"), keys).unwrap();
+        let output = sourced(
+            &installed,
+            "check_login",
+            &[("HOME", &worker), ("RATTLE_USER", Path::new("nobody-here"))],
+        );
+        assert_eq!(output.status.success(), ok, "{output:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_documented_user_data_command_refuses_a_bad_key_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::os::unix::fs::symlink(repo().join("scripts"), dir.join("scripts")).unwrap();
+    let home = dir.join("home");
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    let key = keygen(&dir.join("other"), "other");
+    let public = home.join(".ssh/id_ed25519.pub");
+    let command = documented_render_command();
+    for contents in [
+        None,
+        Some(String::new()),
+        Some("\n".to_owned()),
+        Some("not a key\n".to_owned()),
+        Some(format!("{key}\n{key}\n")),
+        Some("ssh-ed25519 AAAAnotbase64!!! comment\n".to_owned()),
+        Some(fs::read_to_string(dir.join("other")).unwrap()),
+    ] {
+        let _ = fs::remove_file(&public);
+        if let Some(contents) = &contents {
+            fs::write(&public, contents).unwrap();
+        }
+        // The documented command removes what a failed run leaves.
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .current_dir(dir)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(!output.stderr.is_empty(), "{contents:?}");
+        assert!(!dir.join("user-data.yaml").exists(), "{contents:?}");
+        let output = Command::new(repo().join("scripts/worker/user-data.sh"))
+            .arg(&public)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{contents:?}");
+        assert!(output.stdout.is_empty(), "{contents:?}");
     }
 }

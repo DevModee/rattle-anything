@@ -1,7 +1,9 @@
 #cloud-config
-# A disposable rattle-anything worker on Ubuntu 24.04 (x86-64). Replace <SSH_PUBLIC_KEY> with
-# your public key, and change /etc/rattle-worker.env below if needed, then pass this file as the
-# server's user data. docs/worker-setup.md ("Temporary Hetzner worker") has the whole runbook.
+# A disposable rattle-anything worker on Ubuntu 24.04 (x86-64). Change /etc/rattle-worker.env
+# below if needed, then render it with your public key and pass the result as the server's user
+# data:
+#   scripts/worker/user-data.sh ~/.ssh/id_ed25519.pub > user-data.yaml
+# docs/worker-setup.md ("Temporary Hetzner worker") has the whole runbook.
 #
 # The embedded script is scripts/worker/bootstrap-rattle.sh, byte for byte; a test keeps the two
 # equal. It checks the CPU and RAM, adds a swapfile on 32 GB machines, installs Bazelisk and
@@ -296,14 +298,23 @@ write_files:
           say "started rattle-bootstrap.service; follow $home/bootstrap.log"
       }
 
+      # The user data must have given the worker user a public key. The placeholder is spelled in two
+      # parts here, so replacing it everywhere in hetzner-cloud-init.yaml leaves this check intact.
+      check_login() {
+          local keys=$home/.ssh/authorized_keys
+          if grep -qsF '<SSH_PUBLIC''_KEY>' "$keys"; then
+              die "$keys still holds the key placeholder, so nobody can log in as $RATTLE_USER. Render the user data with scripts/worker/user-data.sh."
+          fi
+          grep -qsE '^(ssh-|ecdsa-|sk-)' "$keys" ||
+              die "$keys holds no public key, so nobody can log in as $RATTLE_USER. Render the user data with scripts/worker/user-data.sh."
+      }
+
       system_main() {
           [ "$(id -u)" -eq 0 ] || die "'system' runs as root."
           getent passwd "$RATTLE_USER" > /dev/null || die "There is no user $RATTLE_USER."
           rm -f "$failed_file"
           timed settings check_settings
-          if grep -qs '<SSH_PUBLIC_KEY>' "$home/.ssh/authorized_keys"; then
-              die "The cloud-init still has the <SSH_PUBLIC_KEY> placeholder, so nobody can log in as $RATTLE_USER."
-          fi
+          timed login check_login
           timed preflight preflight
           timed swap add_swap
           timed bazelisk install_bazelisk
@@ -420,11 +431,14 @@ write_files:
           say "done: $(grep '^compiler_sha256=' "$done_file")"
       }
 
-      case "${1:-}" in
-          system) system_main ;;
-          "") user_main ;;
-          *) die "usage: $0 [system]" ;;
-      esac
+      # Sourced, as the tests do, this file only defines its functions.
+      if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+          case "${1:-}" in
+              system) system_main ;;
+              "") user_main ;;
+              *) die "usage: $0 [system]" ;;
+          esac
+      fi
 
 runcmd:
   - [/usr/local/bin/bootstrap-rattle.sh, system]

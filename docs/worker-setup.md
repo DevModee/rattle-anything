@@ -100,8 +100,10 @@ Rattle's README asks for x86-64 Linux with AVX2 (the scripts and `doctor` check 
 ### 1. Prepare the user data
 
 ```sh
-sed "s|<SSH_PUBLIC_KEY>|$(cat ~/.ssh/id_ed25519.pub)|" scripts/worker/hetzner-cloud-init.yaml > user-data.yaml
+scripts/worker/user-data.sh ~/.ssh/id_ed25519.pub > user-data.yaml || rm -f user-data.yaml
 ```
+
+This puts your public key on the `ssh_authorized_keys` line of `hetzner-cloud-init.yaml` and changes no other line; any comment in the key is safe. It fails, and leaves no `user-data.yaml`, if the key file is missing, empty or not exactly one public key line. If you edit the file by hand instead, quote the key and change only that line. Either way, the server checks at first boot that the user `rattle` got a key, and stops if it did not. Keep `user-data.yaml` outside this repository.
 
 `/etc/rattle-worker.env` in that file sets `RATTLE_REV`, the full Rattle commit to check out. The workspace's `MODULE.bazel` repeats Rattle's toolchain pin at the same commit, so change one only with the other. Leave `RATTLE_COMPILER_SHA256` empty to bootstrap; see [Restoring a saved compiler](#restoring-a-saved-compiler) to skip it.
 
