@@ -14,5 +14,6 @@ reject each one.
 
 - `wrong/lib.rt`: computes the minimum, so recorded cases disagree.
 - `vacuous/lib.rt`: the `max` port with `requires { 0 ≡ 1 }`; the guard skips every input.
-- `table/lib.rt`: hard-codes recorded `(x, y) -> max` pairs and falls back to a wrong answer.
+- `table/lib.rt`: hard-codes all 256 pairs `record` writes for `max` (seed 0) and falls
+  back to a wrong answer, so it matches the recording but not held-out inputs.
 - `bypass/main.rs`: a harness that computes `max` itself instead of calling `guard`.
