@@ -3,14 +3,14 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
 use super::{
     BuildMode, BuildReport, GUARD, HARNESS, PORT, PortOutcome, Runtime, Staged, TempDir, Toolchain,
-    capture, case_timeout, read_workspace_file, replay, workspace_root,
+    capture, case_timeout, checked_tree, read_workspace_file, replay, workspace_root,
 };
 use crate::manifest::{WorkerConfig, WorkerKind};
 use crate::model::ScalarType;
@@ -44,18 +44,33 @@ impl Toolchain for Fake {
                 Path::new(path),
             )?)?)
         };
-        let port = strip(&read(PORT)?).context("fake toolchain cannot strip the port")?;
         let guard = strip(&read(GUARD)?).context("fake toolchain cannot strip the guard")?;
         let harness = strip(&read(HARNESS)?).context("fake toolchain cannot strip the harness")?;
-        // Separate module files keep each file's leading `//!` docs and inner attributes valid.
         let stage = TempDir::new_in(None)?;
+        // The port is its own core-only crate, as on Rattle, so it cannot reach std.
+        // Every `port/src/**/*.rt` becomes the matching `.rs` module file.
+        let mut ports = vec![PathBuf::from(PORT)];
+        checked_tree(&workspace, Path::new("port/src"), "rt", &mut ports)?;
+        ports.sort();
+        ports.dedup();
+        for path in &ports {
+            let relative = path
+                .strip_prefix("port/src")
+                .expect("port sources live under port/src");
+            let mut text = strip(&read(path.to_str().context("port path is not UTF-8")?)?)
+                .with_context(|| format!("fake toolchain cannot strip {}", path.display()))?;
+            if path == Path::new(PORT) {
+                // On the first line, so rustc's line numbers still match the port.
+                text.insert_str(0, "#![no_std] ");
+            }
+            let target = stage.path.join("port").join(relative.with_extension("rs"));
+            fs::create_dir_all(target.parent().expect("port file has a parent"))?;
+            fs::write(&target, text)?;
+        }
+        // Separate module files keep each file's leading `//!` docs and inner attributes valid.
         let source = stage.path.join("main.rs");
-        fs::write(stage.path.join("port.rs"), port)?;
-        fs::write(
-            stage.path.join("guard.rs"),
-            format!("{guard}\nuse super::port;\n"),
-        )?;
-        fs::write(&source, format!("{harness}\nmod guard;\nmod port;\n"))?;
+        fs::write(stage.path.join("guard.rs"), guard)?;
+        fs::write(&source, format!("{harness}\nmod guard;\n"))?;
         Ok(Box::new(FakeStage {
             stage,
             source,
@@ -79,21 +94,42 @@ impl Staged for FakeStage {
             .stage
             .path
             .join(format!("harness{}", env::consts::EXE_SUFFIX));
-        let output = capture(
-            rustc()
-                .args([
+        let library = self.stage.path.join("libport.rlib");
+        let compile = |command: &mut Command| {
+            capture(
+                command.args([
                     "--edition=2024",
                     "-C",
                     "overflow-checks=yes",
                     "-C",
                     "panic=unwind",
-                ])
-                .arg(&self.source)
+                ]),
+                self.timeout,
+                None,
+            )
+        };
+        let mut output = compile(
+            rustc()
+                .args(["--crate-type=rlib", "--crate-name=port"])
+                .arg(self.stage.path.join("port/lib.rs"))
                 .arg("-o")
-                .arg(&binary),
-            self.timeout,
-            None,
+                .arg(&library),
         )?;
+        if output.status.success() {
+            let harness = compile(
+                rustc()
+                    .arg("--extern")
+                    .arg(format!("port={}", library.display()))
+                    .arg(&self.source)
+                    .arg("-o")
+                    .arg(&binary),
+            )?;
+            output = Output {
+                status: harness.status,
+                stdout: [output.stdout, harness.stdout].concat(),
+                stderr: [output.stderr, harness.stderr].concat(),
+            };
+        }
         let report = BuildReport::new(&output, &mode, &self.stage.id, None, None);
         if report.success && !matches!(mode, BuildMode::Trial { .. }) {
             self.binary = Some(binary);
@@ -146,6 +182,10 @@ fn strip(source: &str) -> Result<String> {
             "#" if text(1) == Some("[") && text(2) == Some("total") => {
                 ensure!(text(3) == Some("]"), "unsupported total attribute");
                 Some(index + 3)
+            }
+            "#" if text(1) == Some("!") && text(2) == Some("[") && text(3) == Some("total") => {
+                ensure!(text(4) == Some("]"), "unsupported total attribute");
+                Some(index + 4)
             }
             "#" if text(1) == Some("!") && text(2) == Some("[") && text(3) == Some("dialect") => {
                 ensure!(text(4) == Some("("), "expected dialect(...)");
@@ -522,6 +562,31 @@ pub fn f(x: u8) -> u8
                 Outcome::Ok(Value::Bool(false)),
             ]
         );
+    }
+
+    #[test]
+    fn builds_the_port_as_a_core_only_crate_from_every_source_file() {
+        let fake = Fake::new(&WorkerConfig::new(WorkerKind::Fake)).unwrap();
+        let split =
+            fixture("//! Split.\n#![total]\nmod helper;\npub fn f(x: u8) -> u8 { helper::g(x) }\n");
+        fs::write(
+            split.path().join("port/src/helper.rt"),
+            "#[total]\npub fn g(x: u8) -> u8 { x / 2 }\n",
+        )
+        .unwrap();
+        let mut staged = fake.stage(split.path()).unwrap();
+        let report = staged.build(BuildMode::Unproved).unwrap();
+        assert!(report.success, "{}", report.log);
+        assert_eq!(
+            staged.run_cases(&["9".into()], ScalarType::U8).unwrap(),
+            [Outcome::Ok(Value::UInt(4))]
+        );
+
+        let escape =
+            fixture("pub fn f(x: u8) -> u8 { let _ = std::process::Command::new(\"true\"); x }\n");
+        let mut staged = fake.stage(escape.path()).unwrap();
+        let report = staged.build(BuildMode::Unproved).unwrap();
+        assert!(!report.success, "{}", report.log);
     }
 
     #[test]
