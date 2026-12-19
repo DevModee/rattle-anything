@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 
 use super::{
     BAZEL_UNAVAILABLE, BuildMode, BuildReport, DISK_CACHE, PortOutcome, Runtime, Staged, TempDir,
-    Toolchain, WorkerUnavailable, capture, nonce, replay, snapshot,
+    Toolchain, WorkerUnavailable, capture, case_timeout, nonce, replay, snapshot,
 };
 use crate::manifest::{WorkerConfig, WorkerKind, sha256};
 use crate::model::ScalarType;
@@ -229,7 +229,7 @@ impl SshPlan {
             &format!(
                 "binary=\"$dir/{}\"\nlimit={}\n{RUN_HARNESS}",
                 binary.display(),
-                self.connection.timeout.as_secs()
+                case_timeout(self.connection.timeout).as_secs()
             ),
             true,
         ))
@@ -322,6 +322,7 @@ impl Staged for SshStage {
             .as_ref()
             .and_then(|mode| self.plan.replay_argv(mode))
             .context("build a runnable harness first")?;
+        // The remote loop enforces the per-case limit; this local deadline also covers connecting.
         let timeout = self.plan.connection.timeout + Duration::from_secs(1);
         replay(|| command(&argv), lines, result, timeout, Runtime::Ssh)
     }

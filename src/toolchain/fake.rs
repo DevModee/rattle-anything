@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::{
     BuildMode, BuildReport, GUARD, HARNESS, PORT, PortOutcome, Runtime, Staged, TempDir, Toolchain,
-    capture, read_workspace_file, replay, workspace_root,
+    capture, case_timeout, read_workspace_file, replay, workspace_root,
 };
 use crate::manifest::{WorkerConfig, WorkerKind};
 use crate::model::ScalarType;
@@ -110,7 +110,7 @@ impl Staged for FakeStage {
             || Command::new(binary),
             lines,
             result,
-            self.timeout,
+            case_timeout(self.timeout),
             Runtime::Fake,
         )
     }

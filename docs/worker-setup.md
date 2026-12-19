@@ -36,7 +36,7 @@ checked = "off"
 | `rattle_root` | folder holding Rattle's `MODULE.bazel` |
 | `workdir` | directory for staged builds |
 | `rattle_rev` | expected revision of the Rattle checkout |
-| `timeout_s` | invocation timeout in seconds, default 300, at most 86400 |
+| `timeout_s` | invocation timeout in seconds, default 300, at most 86400; a replayed case gets at most 10 s |
 | `checked` | `off` (default) or `take`; `take` trusts prechecked proofs and the verdict says so |
 
 Paths must be absolute, match `[A-Za-z0-9._/-]`, contain no `..` and resolve under `workdir`. For ssh, `host`, `rattle_root` and `workdir` are required.

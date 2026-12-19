@@ -277,7 +277,7 @@ impl Staged for LocalStage {
             || Command::new(binary),
             lines,
             result,
-            self.timeout,
+            case_timeout(self.timeout),
             Runtime::Local,
         )
     }
@@ -706,6 +706,14 @@ fn decode_response(response: &str, result: ScalarType) -> Result<Outcome> {
     Outcome::from_wire_line(response, result)
 }
 
+/// Longest a port may take to answer one replayed case, whatever the worker's `timeout_s`.
+pub(crate) const CASE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The per-case deadline for a worker whose invocation timeout is `timeout`.
+pub(crate) fn case_timeout(timeout: Duration) -> Duration {
+    timeout.min(CASE_TIMEOUT)
+}
+
 fn replay(
     command: impl Fn() -> Command,
     lines: &[String],
@@ -794,6 +802,15 @@ mod tests {
                 Runtime::Local
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn replayed_cases_get_a_short_deadline() {
+        assert_eq!(case_timeout(Duration::from_secs(300)), CASE_TIMEOUT);
+        assert_eq!(
+            case_timeout(Duration::from_millis(400)),
+            Duration::from_millis(400)
         );
     }
 
