@@ -239,21 +239,28 @@ fn worker_failure(mode: &BuildMode, status: ExitStatus, log: &str) -> Option<Wor
     )))
 }
 
-// Keep the original lines and their indented context from Rattle's diagnostics.
+// Keeps each run of indented lines that holds a goal, so Rattle's givens and the facts printed
+// before a goal stay with it, as do the hints after it.
 fn open_goals(log: &str) -> String {
     let mut goals = String::new();
-    let mut in_goal = false;
-    for line in log.lines() {
+    let mut run = String::new();
+    let mut has_goal = false;
+    for line in log.lines().chain([""]) {
         let text = line.trim_start();
-        let lower = text.to_ascii_lowercase();
-        let goal = ["goal ", "open goal", "unproved goal", "unsolved goal"]
-            .iter()
-            .any(|marker| lower.starts_with(marker) || lower.contains(&format!(" {marker}")));
-        in_goal = goal || (in_goal && line.len() > text.len());
-        if in_goal {
-            goals.push_str(line);
-            goals.push('\n');
+        if !text.is_empty() && line.len() > text.len() {
+            let lower = text.to_ascii_lowercase();
+            has_goal |= ["goal ", "open goal", "unproved goal", "unsolved goal"]
+                .iter()
+                .any(|marker| lower.starts_with(marker) || lower.contains(&format!(" {marker}")));
+            run.push_str(line);
+            run.push('\n');
+            continue;
         }
+        if has_goal {
+            goals.push_str(&run);
+        }
+        run.clear();
+        has_goal = false;
     }
     goals
 }
@@ -1253,6 +1260,22 @@ done"#;
         assert_eq!(
             report.open_goals,
             "  goal returns, line 2 : result is bounded\n    where a = args.a\n"
+        );
+        let output = Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: "error: `f` has goals\n    given x : ℕ\n     x≢0 : x ≢ 0\n    goal f-returns, line 3 : x ≡ 1\n      -- the guard passed\n\nINFO: done\n    unrelated detail\n".as_bytes().to_vec(),
+        };
+        let report = BuildReport::new(
+            &output,
+            &BuildMode::Proved,
+            "build",
+            Some(Checked::Off),
+            Some(facts()),
+        );
+        assert_eq!(
+            report.open_goals,
+            "    given x : ℕ\n     x≢0 : x ≢ 0\n    goal f-returns, line 3 : x ≡ 1\n      -- the guard passed\n"
         );
         assert!(!report.real_proved && !report.success);
     }

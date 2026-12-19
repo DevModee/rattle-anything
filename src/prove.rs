@@ -26,7 +26,11 @@ pub struct OpenGoal {
     /// Goal identifier extracted from the header, when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Indented diagnostic context lines printed beneath the header.
+    /// Indented lines printed before the header in the same diagnostic: Rattle's givens and
+    /// the facts known at this goal.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<String>,
+    /// Indented diagnostic lines printed beneath the header, such as Rattle's hints.
     pub details: Vec<String>,
 }
 
@@ -99,6 +103,9 @@ impl ProveReport {
         if !self.open_goals.is_empty() {
             writeln!(writer, "open goals ({}):", self.open_goals.len())?;
             for goal in &self.open_goals {
+                for line in &goal.context {
+                    writeln!(writer, "  {line}")?;
+                }
                 writeln!(writer, "  {}", goal.header)?;
                 for detail in &goal.details {
                     writeln!(writer, "  {detail}")?;
@@ -421,44 +428,79 @@ fn is_worker_unavailable(err: &anyhow::Error) -> bool {
 ///
 /// Open goals are reported verbatim and never synthesized.
 pub fn parse_open_goals(log: &str) -> Vec<OpenGoal> {
+    struct Current {
+        indent: usize,
+        goal: OpenGoal,
+        // Rattle prints `goal NAME, line N : CLAIM`, its hints as `-- ...` lines right below,
+        // and then the facts that the next goal adds, which belong to that goal.
+        rattle: bool,
+        hints: bool,
+    }
+    fn finish(goals: &mut Vec<OpenGoal>, current: Option<Current>, pending: &mut Vec<String>) {
+        match current {
+            Some(Current { mut goal, .. }) => {
+                goal.details.append(pending);
+                goals.push(goal);
+            }
+            None => pending.clear(),
+        }
+    }
+
     let mut goals = Vec::new();
-    let mut current: Option<(usize, OpenGoal)> = None;
+    let mut current: Option<Current> = None;
+    // Indented lines not yet attached: the givens and facts printed before the next goal.
+    let mut pending = Vec::new();
 
     for line in log.lines() {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
 
         if let Some(name) = match_goal_header(trimmed) {
-            if let Some((_, goal)) = current.take() {
-                goals.push(goal);
+            if let Some(Current { mut goal, .. }) = current.take() {
+                if trimmed.starts_with("goal ") && trimmed.contains(" : ") {
+                    goals.push(goal);
+                } else {
+                    goal.details.append(&mut pending);
+                    goals.push(goal);
+                }
             }
-            current = Some((
+            current = Some(Current {
                 indent,
-                OpenGoal {
+                goal: OpenGoal {
                     header: trimmed.to_owned(),
                     name,
+                    context: std::mem::take(&mut pending),
                     details: Vec::new(),
                 },
-            ));
+                rattle: trimmed.starts_with("goal ") && trimmed.contains(" : "),
+                hints: true,
+            });
             continue;
         }
 
-        if let Some((header_indent, ref mut goal)) = current {
-            if trimmed.is_empty() {
-                let (_, finished) = current.take().expect("current is Some");
-                goals.push(finished);
-            } else if indent > header_indent {
-                goal.details.push(line.to_owned());
-            } else {
-                let (_, finished) = current.take().expect("current is Some");
-                goals.push(finished);
+        if trimmed.is_empty() || indent == 0 {
+            finish(&mut goals, current.take(), &mut pending);
+            continue;
+        }
+
+        match &mut current {
+            Some(goal) if indent > goal.indent => {
+                let hint = trimmed.starts_with("--") && !trimmed.contains("no longer known");
+                if !goal.rattle || (goal.hints && hint) {
+                    goal.goal.details.push(line.to_owned());
+                } else {
+                    goal.hints = false;
+                    pending.push(line.to_owned());
+                }
             }
+            Some(_) => {
+                finish(&mut goals, current.take(), &mut pending);
+                pending.push(line.to_owned());
+            }
+            None => pending.push(line.to_owned()),
         }
     }
-
-    if let Some((_, goal)) = current {
-        goals.push(goal);
-    }
+    finish(&mut goals, current, &mut pending);
 
     goals
 }
@@ -625,6 +667,49 @@ mod tests {
         assert_eq!(indented_goals[0].details, vec!["    where a = args.a"]);
 
         assert!(parse_open_goals("INFO: Build completed successfully.\n").is_empty());
+    }
+
+    // Rattle's shape: every message line below the source is indented by 4; the givens come
+    // first, each goal's facts right before it and its hints right after it.
+    #[test]
+    fn attributes_rattle_givens_and_facts_to_their_goal() {
+        let log = concat!(
+            "ERROR: /work/port/BUILD.bazel:5:15: Proving //port:port failed: (Exit 1)\n",
+            "error: `max` has goals\n",
+            "  --> port/src/lib.rt:3:1\n",
+            "    given x : ℕ\n",
+            "    given y : ℕ\n",
+            "      -- each loop's invariant is ⊤ until Invariants.antt gives these\n",
+            "     x<y : x < y\n",
+            "    goal max-returns, line 4 : y ≡ max x y\n",
+            "      -- the guard passed\n",
+            "      -- no longer known: x<y\n",
+            "     y≤x : y ≤ x\n",
+            "    goal max-returns-1, line 4 : x ≡ max x y\n",
+            "      -- the guard passed\n",
+            "\n",
+            "Target //harness:harness failed to build\n",
+        );
+        let goals = parse_open_goals(log);
+        assert_eq!(goals.len(), 2, "{goals:?}");
+        assert_eq!(goals[0].name.as_deref(), Some("max-returns"));
+        assert_eq!(
+            goals[0].context,
+            [
+                "  --> port/src/lib.rt:3:1",
+                "    given x : ℕ",
+                "    given y : ℕ",
+                "      -- each loop's invariant is ⊤ until Invariants.antt gives these",
+                "     x<y : x < y",
+            ]
+        );
+        assert_eq!(goals[0].details, ["      -- the guard passed"]);
+        assert_eq!(goals[1].name.as_deref(), Some("max-returns-1"));
+        assert_eq!(
+            goals[1].context,
+            ["      -- no longer known: x<y", "     y≤x : y ≤ x"]
+        );
+        assert_eq!(goals[1].details, ["      -- the guard passed"]);
     }
 
     #[test]
