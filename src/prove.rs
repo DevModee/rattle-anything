@@ -278,17 +278,18 @@ pub fn prove_with_toolchain(
         }
     }
 
-    // The fake never proves anything, whether or not its build succeeded.
+    // The fake never proves anything, in any mode and whether or not its build succeeded;
+    // a fake trial is still a trial, which `only` and the TRIAL notice record.
     let verification = match &mode {
+        _ if worker_kind == WorkerKind::Fake => Verification::Simulated,
         BuildMode::Trial { .. } => Verification::Trial,
-        BuildMode::Proved if worker_kind == WorkerKind::Fake => Verification::Simulated,
         BuildMode::Proved if real_proved && proved_clauses > 0 => Verification::Proved,
         BuildMode::Proved if real_proved => Verification::Built,
         BuildMode::Proved | BuildMode::Unproved => Verification::Failed,
     };
 
     let mut honesty = Vec::new();
-    if verification == Verification::Trial {
+    if matches!(mode, BuildMode::Trial { .. }) {
         honesty.push(TRIAL);
     }
     if verification == Verification::Built {
@@ -671,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn only_flag_runs_trial_and_reports_trial_without_touching_status() {
+    fn only_flag_on_the_fake_is_a_simulated_trial_without_touching_status() {
         for (name, prefix, clauses) in [
             (
                 "max",
@@ -711,7 +712,7 @@ mod tests {
             .unwrap();
 
             assert_eq!(exit_code, EXIT_PASS, "{name}");
-            assert_eq!(report.verification, Verification::Trial, "{name}");
+            assert_eq!(report.verification, Verification::Simulated, "{name}");
             assert_eq!(report.only.as_deref(), Some(prefix), "{name}");
             assert_eq!(report.proved_clauses, 0, "{name}");
             assert_eq!(report.honesty, vec![TRIAL, SIMULATED, NOT_PROVED], "{name}");
@@ -721,7 +722,10 @@ mod tests {
             let text = String::from_utf8(text).unwrap();
             assert!(text.contains(TRIAL) && text.contains(SIMULATED), "{text}");
             assert!(text.contains(NOT_PROVED), "{text}");
-            assert!(text.contains("verification: trial"), "{text}");
+            assert!(
+                text.contains(&format!("trial: {prefix}\nverification: simulated\n")),
+                "{text}"
+            );
 
             let after_contracts = fs::read_to_string(temp.path().join(CONTRACTS_FILE)).unwrap();
             assert_eq!(before_contracts, after_contracts, "{name}");
@@ -846,6 +850,13 @@ mod tests {
         .unwrap();
         assert_eq!(trial_exit, EXIT_FAIL);
         assert_eq!(trial_report.verification, Verification::Trial);
+        assert_eq!(trial_report.honesty, vec![TRIAL, NOT_PROVED]);
+        assert_eq!(
+            seen.lock().unwrap().last(),
+            Some(&BuildMode::Trial {
+                only: "max".into()
+            })
+        );
         assert_eq!(trial_report.open_goals.len(), 1);
         assert_eq!(
             ContractSet::load(temp.path()).unwrap().clauses[0].status(),
