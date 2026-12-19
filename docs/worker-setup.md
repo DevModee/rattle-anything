@@ -35,11 +35,11 @@ checked = "off"
 | `host` | ssh host, optionally with login name |
 | `rattle_root` | folder holding Rattle's `MODULE.bazel` |
 | `workdir` | directory for staged builds |
-| `rattle_rev` | expected revision of the Rattle checkout |
+| `rattle_rev` | full commit hash of the Rattle checkout; required for a proved build, which runs the `doctor` checks first and refuses on any failure or a different revision |
 | `timeout_s` | invocation timeout in seconds, default 300, at most 86400; a replayed case gets at most 10 s |
 | `checked` | `off` (default) or `take`; `take` trusts prechecked proofs and the verdict says so |
 
-Paths must be absolute, match `[A-Za-z0-9._/-]` and contain no `..`; staged paths must also resolve under `workdir`, while `rattle_root` may live elsewhere. For ssh, `host`, `rattle_root` and `workdir` are required; for local, `rattle_root` is required and `workdir` defaults to the system temporary directory.
+Paths must be absolute, match `[A-Za-z0-9._/-]` and contain no `..`; staged paths must also resolve under `workdir`, while `rattle_root` may live elsewhere. For ssh, `host`, `rattle_root` and `workdir` are required; for local, `rattle_root` is required and `workdir` defaults to the system temporary directory. Without a `workdir`, the local Bazel disk cache is `rattle-anything-disk-cache-UID` there; it is created `0700`, and a cache you do not own or that others can write is refused.
 
 ### Named profiles
 
@@ -54,7 +54,7 @@ workdir = "/home/build/work"
 
 ### Selecting a worker
 
-`--worker` and `RATTLE_ANYTHING_WORKER` take a name. A name selects the `[workers.NAME]` profile from the project file, then the user file. If no profile has that name and it is a backend name (`ssh`, `local` or `fake`), it selects a `[worker]` table of that kind, or that backend with default settings. Any other name fails with `unknown worker`. The ssh `host` is not a worker name. `--worker fake` needs no configuration and runs the fake toolchain.
+`--worker` and `RATTLE_ANYTHING_WORKER` take a name. A name selects the `[workers.NAME]` profile from the project file, then the user file. If no profile has that name and it is a backend name (`ssh`, `local` or `fake`), it selects a `[worker]` table of that kind, or that backend with default settings (a `local` worker has none that work, since it needs `rattle_root`). Any other name fails with `unknown worker`. The ssh `host` is not a worker name. `--worker fake` needs no configuration and runs the fake toolchain.
 
 ### Precedence
 

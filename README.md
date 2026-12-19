@@ -77,19 +77,20 @@ See [docs/how-it-works.md](docs/how-it-works.md) for the pipeline, [docs/worker-
 Every run reports two separate statuses:
 
 - `behavior: pass|fail`: whether the port agrees with the original on recorded and held-out inputs.
-- `verification: proved|trial|simulated|unproved|failed`: whether Rattle proved the contracts.
+- `verification: proved|trial|simulated|unproved|built|failed`: whether Rattle proved the contracts.
 
 What follows from that:
 
 - On the fake toolchain the verification is **SIMULATED**. Nothing is proved.
-- Only a full proved `//harness:harness` build on a real x86-64 worker can say `proved`. `prove --only` is a trial and reports `TRIAL — no verdict`.
+- Only a full proved `//harness:harness` build on a local or ssh worker that passes the `doctor` checks (x86-64 Linux with AVX2, RAM, Bazel, and a Rattle checkout at the full commit hash in `rattle_rev`) can say `proved`. Those checks run on the worker and trust what it reports, and the worker table may come from the project's own `rattle-anything.toml`, so the gate's verdict line names the worker, where it was configured, and the Rattle revision: check them. A proved build with no accepted clause says `built`. `prove --only` is a trial and reports `TRIAL — no verdict`.
 - Recorded cases only suggest contracts. They never establish them.
+- A proved `ensures` is partial correctness: it holds whenever the function returns. The port template sets neither `#![total]` nor `#![never_panics]`, so a port may still panic or loop on inputs the gate never sampled.
 - A proved contract is not equivalence with the original. Every report ends with `not proved: equivalence with the original`.
 - Rattle's frontend is trusted and has known holes. See upstream's [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
 
 ## Real proofs
 
-The headline demo is `max(u64, u64)`: 2^128 inputs, 256 recorded, 10,000 held out, `infer` proposing `result ≡ max x y`, Rattle proving it for every input. That run is **pending a bootstrapped worker**. It has not been run, and nothing here claims a proved result yet. The templates are written against Rattle's public rules but have not been validated against a real build.
+The headline demo is `max(u64, u64)`: 2^128 inputs, 256 recorded, 10,000 held out, `infer` proposing `result ≡ max x y`, Rattle proving it for every input on which the port returns. That run is **pending a bootstrapped worker**. It has not been run, and nothing here claims a proved result yet. The templates are written against Rattle's public rules but have not been validated against a real build.
 
 ## Sister project
 
