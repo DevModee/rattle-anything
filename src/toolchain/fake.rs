@@ -590,6 +590,24 @@ pub fn f(x: u8) -> u8
     }
 
     #[test]
+    fn parameters_named_like_harness_locals_still_build() {
+        let workspace = scaffolded(
+            "pick",
+            "(stdout: u8, words: u8, flag: bool) -> u8",
+            None,
+            "pub fn pick(stdout: u8, words: u8, flag: bool) -> u8 { if flag { stdout } else { words } }\n",
+        );
+        assert_eq!(
+            replay_scaffolded(
+                &workspace,
+                &[&[Value::UInt(1), Value::UInt(2), Value::Bool(true)]],
+                ScalarType::U8
+            ),
+            [Outcome::Ok(Value::UInt(1))]
+        );
+    }
+
+    #[test]
     fn a_stack_overflow_is_overflow_not_abort() {
         let deep =
             fixture("pub fn f(x: u8) -> u8 { if x == 3 { f(x).wrapping_add(1) } else { x } }\n");

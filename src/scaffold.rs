@@ -64,20 +64,24 @@ pub fn is_user_owned(path: &str) -> bool {
 pub fn render(func: &str, sig: &Sig, contracts: &ContractSet) -> Result<BTreeMap<String, String>> {
     let installed = installed_clauses(contracts);
     let params = rust_params(sig);
-    let args = rust_args(sig);
     let result = sig.result().to_string();
     let mut clauses = String::new();
     for (kind, text) in &installed {
         clauses.push_str(&format!("    {} {{ {text} }}\n", kind.as_str()));
     }
+    // Arguments get generated names, so a parameter such as `stdout` or `flag` cannot
+    // shadow the harness's own locals and helper.
     let mut parse = String::new();
-    for param in sig.params() {
+    let mut harness_args = Vec::new();
+    for (index, param) in sig.params().iter().enumerate() {
         let read = match param.ty {
             ScalarType::Bool => "flag(words.next().unwrap())".to_owned(),
             ty => format!("words.next().unwrap().parse::<{ty}>().unwrap()"),
         };
-        parse.push_str(&format!("        let {} = {read};\n", param.name));
+        parse.push_str(&format!("        let arg{index} = {read};\n"));
+        harness_args.push(format!("arg{index}"));
     }
+    let harness_args = harness_args.join(", ");
     let helpers = if sig.params().iter().any(|p| p.ty == ScalarType::Bool) {
         FLAG_HELPER
     } else {
@@ -86,7 +90,7 @@ pub fn render(func: &str, sig: &Sig, contracts: &ContractSet) -> Result<BTreeMap
     let values = [
         ("FN", func),
         ("PARAMS", params.as_str()),
-        ("ARGS", args.as_str()),
+        ("ARGS", harness_args.as_str()),
         ("RESULT", result.as_str()),
         ("CLAUSES", clauses.as_str()),
         ("PARSE", parse.as_str()),
@@ -651,7 +655,7 @@ mod tests {
         for (func, contracts) in [("max", max_contracts()), ("div", div_contracts())] {
             let files = render(func, &sig("(x: u8, y: u8) -> u8"), &contracts).unwrap();
             let main = &files["harness/src/main.rs"];
-            assert!(main.contains(&format!("guard::{func}(x, y)")));
+            assert!(main.contains(&format!("guard::{func}(arg0, arg1)")));
             assert!(!main.contains("port::"));
             assert!(!main.contains("requires") && !main.contains("ensures"));
             let guard = &files[GUARD_LIB];
@@ -669,9 +673,10 @@ mod tests {
         )
         .unwrap();
         let main = &files["harness/src/main.rs"];
-        assert!(main.contains("let a = words.next().unwrap().parse::<u64>().unwrap();"));
-        assert!(main.contains("let b = flag(words.next().unwrap());"));
-        assert!(main.contains("let c = words.next().unwrap().parse::<u16>().unwrap();"));
+        assert!(main.contains("let arg0 = words.next().unwrap().parse::<u64>().unwrap();"));
+        assert!(main.contains("let arg1 = flag(words.next().unwrap());"));
+        assert!(main.contains("let arg2 = words.next().unwrap().parse::<u16>().unwrap();"));
+        assert!(main.contains("guard::pick(arg0, arg1, arg2)"));
         assert!(main.contains("fn flag(word: &str) -> bool"));
         assert!(main.ends_with("}\n"));
         let max = render("max", &sig("(x: u8, y: u8) -> u8"), &ContractSet::default()).unwrap();

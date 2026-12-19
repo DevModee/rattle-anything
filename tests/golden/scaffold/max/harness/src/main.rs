@@ -16,9 +16,9 @@ fn main() {
         }
         // UNVERIFIED: `trim_end`, `split` with a char and `parse` of each width in Rattle's std.
         let mut words = line.trim_end().split(' ');
-        let x = words.next().unwrap().parse::<u8>().unwrap();
-        let y = words.next().unwrap().parse::<u8>().unwrap();
-        let reply = match guard::max(x, y) {
+        let arg0 = words.next().unwrap().parse::<u8>().unwrap();
+        let arg1 = words.next().unwrap().parse::<u8>().unwrap();
+        let reply = match guard::max(arg0, arg1) {
             Some(result) => format!("ok {}\n", result),
             None => String::from("skip\n"),
         };
