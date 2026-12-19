@@ -223,7 +223,7 @@ pub fn prove_with_toolchain(
                      nothing was marked proved, rerun `rattle-anything prove`"
                 );
                 contract::verify_frozen(dir)?;
-                let proved_build = ProvedBuild::real_worker(&build_report.build_id)?;
+                let proved_build = ProvedBuild::real_worker(&build_report.build_id, dir)?;
                 for clause in &mut contracts.clauses {
                     if clause.status() != ClauseStatus::Candidate {
                         clause.mark_proved(&proved_build)?;

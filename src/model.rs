@@ -432,25 +432,48 @@ pub enum ClauseStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProvedBuild {
     build: String,
+    workspace: String,
 }
 
 impl ProvedBuild {
     /// Wraps the identifier of a real-worker proved build.
     ///
+    /// The proof is bound to [`port_fingerprint`] of the project in `dir` as it is now.
     /// Only the real-worker verdict path may call this; simulated and trial builds must not.
-    pub fn real_worker(build: impl Into<String>) -> Result<Self> {
+    pub fn real_worker(build: impl Into<String>, dir: &Path) -> Result<Self> {
         let build = build.into();
         ensure!(!build.trim().is_empty(), "proved build id is empty");
-        Ok(Self { build })
+        Ok(Self {
+            build,
+            workspace: port_fingerprint(dir)?,
+        })
     }
 }
 
-/// The clause digest and build that justify a `proved` status.
+/// SHA-256 of the project's `rattle/port/` tree (sources, specs, proofs and its BUILD file),
+/// as [`crate::manifest::tree_sha256`] computes it; the hash of no bytes when it is missing.
+///
+/// A `proved` clause keeps its status only while this matches the value its proof stored.
+pub fn port_fingerprint(dir: &Path) -> Result<String> {
+    let port = dir.join(crate::scaffold::WORKSPACE_DIR).join("port");
+    match fs::symlink_metadata(&port) {
+        Ok(_) => crate::manifest::tree_sha256(&port),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(crate::manifest::sha256(b""))
+        }
+        Err(error) => Err(error).with_context(|| format!("inspecting {}", port.display())),
+    }
+}
+
+/// The clause digest, build and port fingerprint that justify a `proved` status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Proof {
     digest: String,
     build: String,
+    /// [`port_fingerprint`] when the clause was proved; missing in files from older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
 }
 
 /// A named requires or ensures clause and its recording evidence.
@@ -572,6 +595,7 @@ impl Clause {
         self.proof = Some(Proof {
             digest: clause_digest(self.kind, &self.text),
             build: build.build.clone(),
+            workspace: Some(build.workspace.clone()),
         });
         Ok(())
     }
@@ -639,11 +663,32 @@ impl TryFrom<ContractSetFields> for ContractSet {
 
 impl ContractSet {
     /// Loads the project's `contracts.toml`.
+    ///
+    /// A `proved` clause whose proof was made for another port tree, or that predates port
+    /// fingerprints, is loaded as accepted.
     pub fn load(dir: &Path) -> Result<Self> {
         let path = dir.join(CONTRACTS_FILE);
         let text =
             fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        let mut set: Self =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        if set
+            .clauses
+            .iter()
+            .any(|clause| clause.status == ClauseStatus::Proved)
+        {
+            let current = port_fingerprint(dir).ok();
+            for clause in &mut set.clauses {
+                let bound = clause
+                    .proof
+                    .as_ref()
+                    .is_some_and(|proof| proof.workspace.is_some() && proof.workspace == current);
+                if !bound {
+                    clause.demote();
+                }
+            }
+        }
+        Ok(set)
     }
 
     /// Atomically writes the set as TOML with a trailing newline to `path`, the file itself.
@@ -936,7 +981,7 @@ mod tests {
     fn contracts_toml_preserves_lifecycle_and_evidence() {
         let mut clause = Clause::candidate("max", ClauseKind::Ensures, "result ≡ max x y", 256);
         let temp = tempfile::tempdir().unwrap();
-        let build = ProvedBuild::real_worker("build-1").unwrap();
+        let build = ProvedBuild::real_worker("build-1", temp.path()).unwrap();
         assert!(clause.mark_proved(&build).is_err());
         for status in [
             ClauseStatus::Candidate,
@@ -981,7 +1026,7 @@ mod tests {
         let mut clause = Clause::candidate("max", ClauseKind::Ensures, "result ≡ max x y", 256);
         clause.accept();
         clause
-            .mark_proved(&ProvedBuild::real_worker("build-1").unwrap())
+            .mark_proved(&ProvedBuild::real_worker("build-1", Path::new("/nonexistent")).unwrap())
             .unwrap();
         let text = toml::to_string(&ContractSet {
             clauses: vec![clause.clone()],
@@ -998,7 +1043,7 @@ mod tests {
         clause.demote();
         assert_eq!(clause.status(), ClauseStatus::Accepted);
         assert!(!toml::to_string(&clause).unwrap().contains("build-1"));
-        assert!(ProvedBuild::real_worker(" ").is_err());
+        assert!(ProvedBuild::real_worker(" ", Path::new("/nonexistent")).is_err());
 
         let duplicate = toml::from_str::<ContractSet>(
             "[[clauses]]\nid = 'a'\nkind = 'requires'\ntext = 'y ≢ 0'\nstatus = 'accepted'\n\

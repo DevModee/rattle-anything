@@ -1752,7 +1752,7 @@ mod tests {
         let mut proved = Clause::candidate("max_x_y", ClauseKind::Ensures, "result ≡ max x y", 10);
         proved.accept();
         proved
-            .mark_proved(&ProvedBuild::real_worker("real-build-1").unwrap())
+            .mark_proved(&ProvedBuild::real_worker("real-build-1", dir).unwrap())
             .unwrap();
         let opaque_accepted: ContractSet = toml::from_str(
             "[[clauses]]\nid = 'x_le_result'\nkind = 'ensures'\ntext = 'result ≡ specs.larger x y'\nstatus = 'accepted'\n",

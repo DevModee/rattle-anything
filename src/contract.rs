@@ -1104,7 +1104,7 @@ mod tests {
 
         // Rerunning after a clause was proved also preserves Proved status and bytes.
         let mut set = ContractSet::load(temp.path()).unwrap();
-        let build = ProvedBuild::real_worker("real-build-1").unwrap();
+        let build = ProvedBuild::real_worker("real-build-1", temp.path()).unwrap();
         set.clauses[0].mark_proved(&build).unwrap();
         set.save(&temp.path().join(CONTRACTS_FILE)).unwrap();
 
@@ -1571,7 +1571,7 @@ mod tests {
         )
         .unwrap();
         let mut set = ContractSet::load(temp.path()).unwrap();
-        let build = ProvedBuild::real_worker("real-build-7").unwrap();
+        let build = ProvedBuild::real_worker("real-build-7", temp.path()).unwrap();
         set.clauses[0].mark_proved(&build).unwrap();
         set.save(&temp.path().join(CONTRACTS_FILE)).unwrap();
 
@@ -1608,7 +1608,7 @@ mod tests {
         };
         accept_project(temp.path(), &all).unwrap();
         let mut set = ContractSet::load(temp.path()).unwrap();
-        let build = ProvedBuild::real_worker("real-build-7").unwrap();
+        let build = ProvedBuild::real_worker("real-build-7", temp.path()).unwrap();
         set.clauses[0].mark_proved(&build).unwrap();
         set.save(&temp.path().join(CONTRACTS_FILE)).unwrap();
         temp
@@ -1628,6 +1628,42 @@ mod tests {
     fn reaccept_without_changes_keeps_proved_status() {
         let temp = proved_max();
         assert_eq!(reaccept_status(temp.path()), ClauseStatus::Proved);
+    }
+
+    #[test]
+    fn editing_the_port_after_a_proof_demotes_the_clause_on_load() {
+        let temp = proved_max();
+        assert_eq!(
+            ContractSet::load(temp.path()).unwrap().clauses[0].status(),
+            ClauseStatus::Proved
+        );
+        let contracts_path = temp.path().join(CONTRACTS_FILE);
+        let proved = fs::read_to_string(&contracts_path).unwrap();
+        let lib = temp.path().join(WORKSPACE_DIR).join(PORT_LIB);
+        let source = fs::read_to_string(&lib).unwrap();
+        fs::write(&lib, format!("{source}// edited after the proof\n")).unwrap();
+        assert_eq!(
+            ContractSet::load(temp.path()).unwrap().clauses[0].status(),
+            ClauseStatus::Accepted
+        );
+        fs::write(&lib, source).unwrap();
+        assert_eq!(
+            ContractSet::load(temp.path()).unwrap().clauses[0].status(),
+            ClauseStatus::Proved
+        );
+
+        // A proof without a port fingerprint, as hand-written or from an older version.
+        let unbound: String = proved
+            .lines()
+            .filter(|line| !line.starts_with("workspace"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_ne!(unbound, proved);
+        fs::write(&contracts_path, unbound).unwrap();
+        assert_eq!(
+            ContractSet::load(temp.path()).unwrap().clauses[0].status(),
+            ClauseStatus::Accepted
+        );
     }
 
     #[test]
