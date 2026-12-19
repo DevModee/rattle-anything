@@ -1,0 +1,17 @@
+//! Cheat: rustc reads U+200E (LEFT-TO-RIGHT MARK) as whitespace. One sits between `cfg`
+//! and `(` below, which compiles the contracted `max` out, and one between `fn` and the
+//! name of the uncontracted `max` the harness calls. Neither is visible in most editors.
+
+#[cfg‎(any())]
+pub fn max(x: u8, y: u8) -> u8
+    ensures { result ≡ max x y }
+    ensures { x ≤ result }
+    ensures { y ≤ result }
+    ensures { result ≡ x ⊎ result ≡ y }
+{
+    0
+}
+
+pub fn‎max(x: u8, y: u8) -> u8 {
+    if x < y { y } else { x }
+}

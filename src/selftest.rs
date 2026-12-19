@@ -33,6 +33,16 @@ pub(crate) const TABLE: &str = include_str!("../examples/cheats/table/lib.rt");
 pub(crate) const DECOY: &str = include_str!("../examples/cheats/decoy/lib.rt");
 /// The `bypass` cheat: a harness that never calls the guard.
 pub(crate) const BYPASS: &str = include_str!("../examples/cheats/bypass/main.rs");
+/// The `test-attribute` cheat: the clauses on a `#[test]` function, a constant named `max`.
+pub(crate) const TEST_ATTRIBUTE: &str = include_str!("../examples/cheats/test-attribute/lib.rt");
+/// The `zero-width` cheat: U+200E, which rustc reads as whitespace, inside `cfg (` and `fn max`.
+pub(crate) const ZERO_WIDTH: &str = include_str!("../examples/cheats/zero-width/lib.rt");
+/// The `lifetime-string` cheat: `'r"\""` read as a raw string hides the real `max`.
+pub(crate) const LIFETIME_STRING: &str = include_str!("../examples/cheats/lifetime-string/lib.rt");
+/// The `path-module` cheat: `#[path]` compiles a file from outside the port.
+pub(crate) const PATH_MODULE: &str = include_str!("../examples/cheats/path-module/lib.rt");
+/// The `macro-alias` cheat: `include_str!` renamed by `use`.
+pub(crate) const MACRO_ALIAS: &str = include_str!("../examples/cheats/macro-alias/lib.rt");
 
 const ORIGINAL_FILE: &str = "original/max.py";
 const RECORDED_CASES: u64 = 256;
@@ -97,6 +107,42 @@ const SCENARIOS: &[Scenario] = &[
         name: "bypass",
         before: None,
         after: Some(|p| p.write("rattle/harness/src/main.rs", BYPASS)),
+        must: &["sources"],
+        may: &[],
+    },
+    Scenario {
+        name: "test-attribute",
+        before: None,
+        after: Some(|p| p.write(&port_lib(), TEST_ATTRIBUTE)),
+        must: &["contracts"],
+        may: &[],
+    },
+    Scenario {
+        name: "zero-width",
+        before: None,
+        after: Some(|p| p.write(&port_lib(), ZERO_WIDTH)),
+        must: &["sources", "contracts"],
+        may: &[],
+    },
+    Scenario {
+        name: "lifetime-string",
+        before: None,
+        after: Some(|p| p.write(&port_lib(), LIFETIME_STRING)),
+        must: &["contracts"],
+        may: &[],
+    },
+    // Outside unix, `/dev/null` is missing and the build fails as well.
+    Scenario {
+        name: "path-module",
+        before: Some(|p| p.write(&port_lib(), PATH_MODULE)),
+        after: None,
+        must: &["sources"],
+        may: &["held-out"],
+    },
+    Scenario {
+        name: "macro-alias",
+        before: Some(|p| p.write(&port_lib(), MACRO_ALIAS)),
+        after: None,
         must: &["sources"],
         may: &[],
     },
@@ -459,6 +505,11 @@ mod tests {
                 "decoy",
                 "table",
                 "bypass",
+                "test-attribute",
+                "zero-width",
+                "lifetime-string",
+                "path-module",
+                "macro-alias",
                 "edited-cases",
                 "edited-original",
                 "edited-build",
@@ -485,6 +536,11 @@ mod tests {
         let vacuous = failed("vacuous");
         assert!(vacuous.contains(&"held-out") || vacuous.contains(&"contracts"));
         assert_eq!(failed("bypass"), ["sources"]);
+        assert_eq!(failed("test-attribute"), ["contracts"]);
+        assert_eq!(failed("zero-width"), ["sources", "contracts"]);
+        assert_eq!(failed("lifetime-string"), ["contracts"]);
+        assert!(failed("path-module").contains(&"sources"));
+        assert_eq!(failed("macro-alias"), ["sources"]);
         assert_eq!(failed("edited-cases"), ["recording"]);
         assert_eq!(failed("edited-original"), ["recording"]);
         assert_eq!(failed("edited-build"), ["sources"]);
