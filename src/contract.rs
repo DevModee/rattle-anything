@@ -188,22 +188,29 @@ where
     };
 
     let mut updated = existing.clone();
-    let old_clauses_sha = existing.accepted_clauses_sha256();
     for clause in &mut updated.clauses {
         if selected.contains(clause.id.as_str()) {
             clause.accept();
         }
     }
     let new_clauses_sha = updated.accepted_clauses_sha256();
-    // If previously frozen contracts changed, previously proved clauses must be re-proved.
-    if existing.clauses_sha256.is_some() && old_clauses_sha != new_clauses_sha {
+
+    let workspace = dir.join(WORKSPACE_DIR);
+    let specs_sha = specs_sha256(&workspace.join(PORT_SPECS_DIR))?;
+    // Proofs hold only for the frozen clauses and specs, so any change to either demotes all.
+    let clauses_changed = existing
+        .clauses_sha256
+        .as_ref()
+        .is_some_and(|frozen| *frozen != new_clauses_sha);
+    let specs_changed = existing
+        .specs_sha256
+        .as_ref()
+        .is_some_and(|frozen| *frozen != specs_sha);
+    if clauses_changed || specs_changed {
         for clause in &mut updated.clauses {
             clause.demote();
         }
     }
-
-    let workspace = dir.join(WORKSPACE_DIR);
-    let specs_sha = specs_sha256(&workspace.join(PORT_SPECS_DIR))?;
     updated.clauses_sha256 = Some(new_clauses_sha.clone());
     updated.specs_sha256 = Some(specs_sha.clone());
 
@@ -1294,5 +1301,68 @@ mod tests {
         assert_eq!(reloaded.clauses[0].status(), ClauseStatus::Accepted);
         assert_eq!(reloaded.clauses[1].status(), ClauseStatus::Accepted);
         verify_frozen(temp.path()).unwrap();
+    }
+
+    /// Accepts `max_x_y` on max and records it as proved by a real build.
+    fn proved_max() -> tempfile::TempDir {
+        let temp = copy_example("max");
+        write_candidates(
+            temp.path(),
+            vec![Clause::candidate(
+                "max_x_y",
+                ClauseKind::Ensures,
+                "result ≡ max x y",
+                256,
+            )],
+        );
+        let all = AcceptArgs {
+            ids: Vec::new(),
+            all: true,
+        };
+        accept_project(temp.path(), &all).unwrap();
+        let mut set = ContractSet::load(temp.path()).unwrap();
+        let build = ProvedBuild::real_worker("real-build-7").unwrap();
+        set.clauses[0].mark_proved(&build).unwrap();
+        set.save(&temp.path().join(CONTRACTS_FILE)).unwrap();
+        temp
+    }
+
+    fn reaccept_status(dir: &Path) -> ClauseStatus {
+        let all = AcceptArgs {
+            ids: Vec::new(),
+            all: true,
+        };
+        accept_project(dir, &all).unwrap();
+        verify_frozen(dir).unwrap();
+        ContractSet::load(dir).unwrap().clauses[0].status()
+    }
+
+    #[test]
+    fn reaccept_without_changes_keeps_proved_status() {
+        let temp = proved_max();
+        assert_eq!(reaccept_status(temp.path()), ClauseStatus::Proved);
+    }
+
+    #[test]
+    fn reaccept_after_editing_specs_demotes_proved_clause() {
+        let temp = proved_max();
+        let specs_dir = temp.path().join(WORKSPACE_DIR).join(PORT_SPECS_DIR);
+        fs::create_dir_all(&specs_dir).unwrap();
+        fs::write(specs_dir.join("Lib.antt"), "-- new spec\n").unwrap();
+        assert!(verify_frozen(temp.path()).is_err());
+        assert_eq!(reaccept_status(temp.path()), ClauseStatus::Accepted);
+    }
+
+    #[test]
+    fn reaccept_after_editing_clause_text_demotes_proved_clause() {
+        let temp = proved_max();
+        let contracts_path = temp.path().join(CONTRACTS_FILE);
+        let original = fs::read_to_string(&contracts_path).unwrap();
+        fs::write(
+            &contracts_path,
+            original.replace("result ≡ max x y", "x ≤ result"),
+        )
+        .unwrap();
+        assert_eq!(reaccept_status(temp.path()), ClauseStatus::Accepted);
     }
 }
