@@ -81,12 +81,19 @@ impl Pinning {
     }
 }
 
-/// The accepted and proved clauses as `KIND { TEXT }`, proved ones marked `[proved]`, and
-/// their pinning over the recorded `ok` cases.
+/// Label of a clause this run's real proved build proved.
+pub const PROVED_NOW: &str = "[proved]";
+/// Label of a clause `contracts.toml` records as proved by an earlier build, not this run.
+pub const PROVED_EARLIER: &str = "[proved by an earlier build]";
+
+/// The accepted and proved clauses as `KIND { TEXT }`, and their pinning over the recorded
+/// `ok` cases. Proved clauses are marked [`PROVED_NOW`] when `proved_now` says this run proved
+/// them, and otherwise [`PROVED_EARLIER`]: stored evidence, not this run's verdict.
 pub fn accepted_summary(
     sig: &Sig,
     cases: &[Case],
     contracts: &ContractSet,
+    proved_now: bool,
 ) -> (Vec<String>, Pinning) {
     let accepted: Vec<Clause> = contracts
         .clauses
@@ -97,12 +104,16 @@ pub fn accepted_summary(
     let lines = accepted
         .iter()
         .map(|clause| {
-            let proved = if clause.status() == ClauseStatus::Proved {
-                " [proved]"
-            } else {
-                ""
-            };
-            format!("{} {{ {} }}{proved}", clause.kind().as_str(), clause.text())
+            let mut line = format!("{} {{ {} }}", clause.kind().as_str(), clause.text());
+            if clause.status() == ClauseStatus::Proved {
+                line.push(' ');
+                line.push_str(if proved_now {
+                    PROVED_NOW
+                } else {
+                    PROVED_EARLIER
+                });
+            }
+            line
         })
         .collect();
     (lines, compute_pinning(sig, cases, &accepted))

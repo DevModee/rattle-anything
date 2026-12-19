@@ -635,7 +635,9 @@ fn check_contracts(dir: &Path, manifest: &Manifest, cases: &[Case]) -> Check {
     const NAME: &str = "contracts";
     match contract::verify_frozen(dir).and_then(|()| ContractSet::load(dir)) {
         Ok(contracts) => {
-            let (clauses, pinning) = infer::accepted_summary(&manifest.sig, cases, &contracts);
+            // The gate never marks a clause proved: any `[proved]` label is stored evidence.
+            let (clauses, pinning) =
+                infer::accepted_summary(&manifest.sig, cases, &contracts, false);
             let mut detail = format!(
                 "{} accepted clause(s) installed verbatim; hashes match; pinning (accepted) {}",
                 clauses.len(),

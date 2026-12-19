@@ -47,7 +47,8 @@ pub struct ProveReport {
     pub build_ok: bool,
     /// Number of clauses marked `proved` by this run (always 0 for fake and trial builds).
     pub proved_clauses: usize,
-    /// Accepted and proved clauses as `KIND { TEXT }`, proved ones marked `[proved]`.
+    /// Accepted and proved clauses as `KIND { TEXT }`; proved ones are marked `[proved]` when
+    /// this run proved them, else `[proved by an earlier build]`.
     pub clauses: Vec<String>,
     /// Pinning of the accepted clauses over the recorded `ok` cases, when they can be read.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -307,15 +308,21 @@ pub fn prove_with_toolchain(
         EXIT_FAIL
     };
 
+    // Only this run's real proved build vouches for a proved label; others are history.
+    let proved_now = verification == Verification::Proved;
     let (clauses, pinning) = if contracts_path.exists() {
         let contracts = ContractSet::load(dir)?;
         let manifest = Manifest::load(dir)?;
         match read_cases(&dir.join(CASES_FILE)) {
             Ok(cases) => {
-                let (clauses, pinning) = accepted_summary(&manifest.sig, &cases, &contracts);
+                let (clauses, pinning) =
+                    accepted_summary(&manifest.sig, &cases, &contracts, proved_now);
                 (clauses, Some(pinning))
             }
-            Err(_) => (accepted_summary(&manifest.sig, &[], &contracts).0, None),
+            Err(_) => (
+                accepted_summary(&manifest.sig, &[], &contracts, proved_now).0,
+                None,
+            ),
         }
     } else {
         (Vec::new(), None)
@@ -506,6 +513,7 @@ mod tests {
 
     use crate::cli::{AcceptArgs, Cli, ScaffoldArgs, dispatch};
     use crate::contract::accept_project;
+    use crate::manifest::WorkerConfig;
     use crate::model::{Clause, ClauseKind, ScalarType};
     use crate::scaffold;
     use crate::toolchain::{BuildReport, PortOutcome, Staged};
@@ -854,6 +862,28 @@ mod tests {
         assert_eq!(trial_exit, EXIT_FAIL);
         assert_eq!(trial_report.verification, Verification::Trial);
         assert_eq!(trial_report.honesty, vec![TRIAL, NOT_PROVED]);
+        // A run that proved nothing shows the stored label as an earlier build's evidence.
+        assert_eq!(
+            trial_report.clauses,
+            ["ensures { result ≡ max x y } [proved by an earlier build]"]
+        );
+        let fake = toolchain::for_worker(&WorkerConfig::new(WorkerKind::Fake)).unwrap();
+        let (simulated, _) = prove_with_toolchain(
+            temp.path(),
+            WorkerKind::Fake,
+            "worker: fake",
+            &*fake,
+            &ProveArgs { only: None },
+        )
+        .unwrap();
+        assert_eq!(simulated.verification, Verification::Simulated);
+        let mut text = Vec::new();
+        simulated.write(&mut text, false).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains("ensures { result ≡ max x y } [proved by an earlier build]\n"),
+            "{text}"
+        );
         assert_eq!(
             seen.lock().unwrap().last(),
             Some(&BuildMode::Trial { only: "max".into() })
