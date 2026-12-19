@@ -13,6 +13,8 @@ pub const SIMULATED: &str = "SIMULATED — nothing was proved";
 pub const TRIAL: &str = "TRIAL — no verdict";
 /// Message for a real worker's build that skipped proof checking.
 pub const UNPROVED: &str = "UNPROVED — no proof was attempted";
+/// Message for a real proved build of a port with no accepted clause.
+pub const BUILT: &str = "BUILT — no accepted clause, nothing was proved";
 /// Scope of both the behavior checks and the proof verdict.
 pub const NOT_PROVED: &str = "not proved: equivalence with the original";
 
@@ -47,6 +49,8 @@ pub enum Verification {
     Simulated,
     /// A real worker ran an unproved build, as `compare` without `--proved`.
     Unproved,
+    /// A real proved build succeeded, but the port has no accepted clause to prove.
+    Built,
     /// A proved build was missing or failed.
     Failed,
 }
@@ -57,6 +61,7 @@ impl Verification {
             Self::Trial => Some(TRIAL),
             Self::Simulated => Some(SIMULATED),
             Self::Unproved => Some(UNPROVED),
+            Self::Built => Some(BUILT),
             Self::Proved | Self::Failed => None,
         }
     }
@@ -69,6 +74,7 @@ impl fmt::Display for Verification {
             Self::Trial => "trial",
             Self::Simulated => "simulated",
             Self::Unproved => "unproved",
+            Self::Built => "built",
             Self::Failed => "failed",
         })
     }
@@ -141,6 +147,7 @@ mod tests {
         assert_eq!(SIMULATED, "SIMULATED — nothing was proved");
         assert_eq!(TRIAL, "TRIAL — no verdict");
         assert_eq!(UNPROVED, "UNPROVED — no proof was attempted");
+        assert_eq!(BUILT, "BUILT — no accepted clause, nothing was proved");
         assert_eq!(NOT_PROVED, "not proved: equivalence with the original");
     }
 
@@ -152,6 +159,7 @@ mod tests {
                 (Verification::Trial, "trial", Some(TRIAL)),
                 (Verification::Simulated, "simulated", Some(SIMULATED)),
                 (Verification::Unproved, "unproved", Some(UNPROVED)),
+                (Verification::Built, "built", Some(BUILT)),
                 (Verification::Failed, "failed", None),
             ] {
                 let report = Report::new(behavior, verification);

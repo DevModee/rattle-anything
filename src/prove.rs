@@ -11,7 +11,7 @@ use crate::cli::{EXIT_FAIL, EXIT_PASS, EXIT_USAGE, EXIT_WORKER, Global, ProveArg
 use crate::contract;
 use crate::manifest::{Checked, Manifest, WorkerKind, load_worker, sha256};
 use crate::model::{CONTRACTS_FILE, ClauseStatus, ContractSet, ProvedBuild};
-use crate::report::{NOT_PROVED, SIMULATED, TRIAL, Verification};
+use crate::report::{BUILT, NOT_PROVED, SIMULATED, TRIAL, Verification};
 use crate::scaffold::WORKSPACE_DIR;
 use crate::toolchain::{self, BuildMode, Toolchain, WorkerUnavailable};
 
@@ -252,18 +252,21 @@ pub fn prove_with_toolchain(
         }
     }
 
+    // The fake never proves anything, whether or not its build succeeded.
     let verification = match &mode {
         BuildMode::Trial { .. } => Verification::Trial,
-        BuildMode::Proved if real_proved => Verification::Proved,
-        BuildMode::Proved if worker_kind == WorkerKind::Fake && build_report.success => {
-            Verification::Simulated
-        }
-        _ => Verification::Failed,
+        BuildMode::Proved if worker_kind == WorkerKind::Fake => Verification::Simulated,
+        BuildMode::Proved if real_proved && proved_clauses > 0 => Verification::Proved,
+        BuildMode::Proved if real_proved => Verification::Built,
+        BuildMode::Proved | BuildMode::Unproved => Verification::Failed,
     };
 
     let mut honesty = Vec::new();
     if verification == Verification::Trial {
         honesty.push(TRIAL);
+    }
+    if verification == Verification::Built {
+        honesty.push(BUILT);
     }
     // Only rustc runs on the fake, whatever the mode.
     if worker_kind == WorkerKind::Fake {
@@ -830,6 +833,49 @@ mod tests {
         assert_eq!(
             ContractSet::load(temp.path()).unwrap().clauses[0].status(),
             ClauseStatus::Accepted
+        );
+    }
+
+    #[test]
+    fn a_build_with_nothing_to_prove_is_built_and_a_failed_fake_build_is_simulated() {
+        let temp = prepared_example(
+            "max",
+            vec![Clause::candidate(
+                "max_x_y",
+                ClauseKind::Ensures,
+                "result ≡ max x y",
+                256,
+            )],
+        );
+        fs::remove_file(temp.path().join(CONTRACTS_FILE)).unwrap();
+        let mock = |success: bool| MockToolchain {
+            seen_modes: Arc::new(Mutex::new(Vec::new())),
+            response: BuildReportTemplate {
+                success,
+                log: String::new(),
+                real_proved: success,
+                build_id: "real-stage-1".into(),
+                checked: Some(Checked::Off),
+            },
+        };
+        let prove = |kind: WorkerKind, success: bool| {
+            prove_with_toolchain(
+                temp.path(),
+                kind,
+                "worker",
+                &mock(success),
+                &ProveArgs { only: None },
+            )
+            .unwrap()
+            .0
+        };
+        let built = prove(WorkerKind::Local, true);
+        assert_eq!(built.verification, Verification::Built);
+        assert_eq!(built.proved_clauses, 0);
+        assert!(built.honesty.contains(&BUILT));
+        assert_eq!(
+            prove(WorkerKind::Fake, false).verification,
+            Verification::Simulated
         );
     }
 

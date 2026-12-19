@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 
 use crate::cli::{CompareArgs, EXIT_FAIL, EXIT_PASS, EXIT_USAGE, EXIT_WORKER, Global};
 use crate::manifest::{self, Manifest, WorkerKind};
-use crate::model::{CASES_FILE, Case, OriginalOutcome, Outcome, Sig, read_cases, wire_args};
+use crate::model::{
+    CASES_FILE, CONTRACTS_FILE, Case, ClauseStatus, ContractSet, OriginalOutcome, Outcome, Sig,
+    read_cases, wire_args,
+};
 use crate::record;
 use crate::report::{Behavior, NOT_PROVED, Report, Verification};
 use crate::scaffold::WORKSPACE_DIR;
@@ -117,9 +120,14 @@ fn compare(global: &Global, args: &CompareArgs, output: &mut impl Write) -> Resu
         BuildMode::Unproved
     };
     let build = staged.build(mode.clone()).context("building the harness")?;
+    let clauses = dir.join(CONTRACTS_FILE).exists()
+        && ContractSet::load(dir)?
+            .clauses
+            .iter()
+            .any(|clause| clause.status() != ClauseStatus::Candidate);
     let mut report = Report::new(
         Behavior::Fail,
-        verification(worker.config.kind, mode, &build),
+        verification(worker.config.kind, mode, &build, clauses),
     );
     report.checked = build.checked;
 
@@ -201,11 +209,19 @@ fn compare(global: &Global, args: &CompareArgs, output: &mut impl Write) -> Resu
     })
 }
 
-fn verification(worker: WorkerKind, mode: BuildMode, build: &BuildReport) -> Verification {
+// `clauses` says whether any accepted clause exists for a proved build to prove.
+fn verification(
+    worker: WorkerKind,
+    mode: BuildMode,
+    build: &BuildReport,
+    clauses: bool,
+) -> Verification {
     if worker == WorkerKind::Fake {
         Verification::Simulated
     } else if mode != BuildMode::Proved {
         Verification::Unproved
+    } else if build.success && build.real_proved && !clauses {
+        Verification::Built
     } else if build.success && build.real_proved {
         Verification::Proved
     } else {
@@ -547,26 +563,30 @@ mod tests {
             revision: None,
         };
         assert_eq!(
-            verification(WorkerKind::Local, BuildMode::Unproved, &build),
+            verification(WorkerKind::Local, BuildMode::Unproved, &build, true),
             Verification::Unproved
         );
         assert_eq!(
-            verification(WorkerKind::Local, BuildMode::Proved, &build),
+            verification(WorkerKind::Local, BuildMode::Proved, &build, true),
             Verification::Proved
         );
         assert_eq!(
-            verification(WorkerKind::Fake, BuildMode::Proved, &build),
+            verification(WorkerKind::Local, BuildMode::Proved, &build, false),
+            Verification::Built
+        );
+        assert_eq!(
+            verification(WorkerKind::Fake, BuildMode::Proved, &build, true),
             Verification::Simulated
         );
         build.real_proved = false;
         assert_eq!(
-            verification(WorkerKind::Local, BuildMode::Proved, &build),
+            verification(WorkerKind::Local, BuildMode::Proved, &build, true),
             Verification::Failed
         );
         build.real_proved = true;
         build.success = false;
         assert_eq!(
-            verification(WorkerKind::Local, BuildMode::Proved, &build),
+            verification(WorkerKind::Local, BuildMode::Proved, &build, true),
             Verification::Failed
         );
     }
