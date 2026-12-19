@@ -502,7 +502,18 @@ pub fn sha256(data: &[u8]) -> String {
 /// hashed text holds one `PATH\0FILE_SHA256\n` line per file. Symlinks and other non-regular
 /// entries are rejected, and a missing directory is an error.
 pub fn tree_sha256(dir: &Path) -> Result<String> {
-    fn walk(dir: &Path, prefix: &str, files: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    tree_sha256_skipping(dir, &[])
+}
+
+/// [`tree_sha256`], leaving out regular files with one of the `skipped` names wherever they
+/// are, such as the `.DS_Store` Finder writes and staging never copies.
+pub fn tree_sha256_skipping(dir: &Path, skipped: &[&str]) -> Result<String> {
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        skipped: &[&str],
+        files: &mut Vec<(String, PathBuf)>,
+    ) -> Result<()> {
         let entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
         for entry in entries {
             let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
@@ -516,9 +527,11 @@ pub fn tree_sha256(dir: &Path) -> Result<String> {
                 .file_type()
                 .with_context(|| format!("inspecting {}", path.display()))?;
             if kind.is_dir() {
-                walk(&path, &format!("{relative}/"), files)?;
+                walk(&path, &format!("{relative}/"), skipped, files)?;
             } else if kind.is_file() {
-                files.push((relative, path));
+                if !skipped.contains(&name) {
+                    files.push((relative, path));
+                }
             } else {
                 return Err(anyhow!("{} is not a regular file", path.display()));
             }
@@ -527,7 +540,7 @@ pub fn tree_sha256(dir: &Path) -> Result<String> {
     }
 
     let mut files = Vec::new();
-    walk(dir, "", &mut files)?;
+    walk(dir, "", skipped, &mut files)?;
     files.sort();
     let mut listing = String::new();
     for (relative, path) in files {

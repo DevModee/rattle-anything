@@ -886,6 +886,45 @@ mod tests {
     }
 
     #[test]
+    fn finder_metadata_does_not_unbind_a_proof_but_a_port_edit_does() {
+        let temp = prepared_example(
+            "max",
+            vec![Clause::candidate(
+                "max_x_y",
+                ClauseKind::Ensures,
+                "result ≡ max x y",
+                256,
+            )],
+        );
+        let mock = MockToolchain {
+            seen_modes: Arc::new(Mutex::new(Vec::new())),
+            response: BuildReportTemplate {
+                success: true,
+                log: String::new(),
+                real_proved: true,
+                build_id: "real-stage-5".into(),
+                checked: Some(Checked::Off),
+            },
+        };
+        prove_with_toolchain(
+            temp.path(),
+            WorkerKind::Local,
+            "worker",
+            &mock,
+            &ProveArgs { only: None },
+        )
+        .unwrap();
+        let status = || ContractSet::load(temp.path()).unwrap().clauses[0].status();
+        assert_eq!(status(), ClauseStatus::Proved);
+        let port = temp.path().join(WORKSPACE_DIR).join("port");
+        fs::write(port.join(".DS_Store"), "Bud1").unwrap();
+        fs::write(port.join("src/.DS_Store"), "Bud1").unwrap();
+        assert_eq!(status(), ClauseStatus::Proved);
+        fs::write(port.join("src/extra.rt"), "pub fn extra() {}\n").unwrap();
+        assert_eq!(status(), ClauseStatus::Accepted);
+    }
+
+    #[test]
     fn a_build_with_nothing_to_prove_is_built_and_a_failed_fake_build_is_simulated() {
         let temp = prepared_example(
             "max",
