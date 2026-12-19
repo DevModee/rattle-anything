@@ -26,11 +26,13 @@ init -> record -> scaffold -> compare -> infer -> accept -> prove -> gate
 
 ## Outcome matrix
 
-The original gives `ok` or `error`. The port gives `ok`, `skip` (guard refused), `abort` (a panic, arithmetic overflow included: SIGILL; exit 101 on the fake), `overflow` (a stack overflow: SIGTRAP; Rust's stack-overflow abort on the fake) or `timeout`. A harness that ends any other way, such as SIGKILL or SIGSEGV, is a replay error, not an answer.
+The original gives `ok` or `error`. The port gives `ok`, `skip` (guard refused), `abort` (a panic: SIGILL; exit 101 on the fake), `overflow` (Rattle's runtime overflow, out of stack, a type too deep or too large, or out of table space: SIGTRAP; Rust's stack-overflow abort on the fake), `crash` (SIGBUS, SIGFPE or SIGSEGV) or `timeout`. A harness that ends any other way, such as SIGKILL, is a replay error, not an answer.
+
+Plain Rattle does not check arithmetic or indices at run time: an overflow, a division by zero or a bad index is a proof obligation, so a proved build refuses a port that could hit one, and an unproved build, such as `harness.fast`, guarantees nothing about it. It may wrap or crash. Only `#![dialect(Rust)]` modules panic instead. The fake follows suit: it compiles the port without overflow checks, so arithmetic wraps, unless some port module declares `#![dialect(Rust)]`; rustc has one setting per crate, so then all of the port's arithmetic panics on overflow. Division by zero panics on the fake either way.
 
 - An `ok` matches an equal `ok`.
 - An `error` matches `skip` or `abort`.
-- Everything else fails. A `requires` that skips an input where the original returned `ok` therefore fails.
+- Everything else fails, `crash` included. A `requires` that skips an input where the original returned `ok` therefore fails.
 
 Both kinds of case are counted. A lost worker connection exits 3.
 

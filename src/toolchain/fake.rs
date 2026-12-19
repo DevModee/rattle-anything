@@ -55,11 +55,18 @@ impl Toolchain for Fake {
         checked_tree(&workspace, Path::new("port/src"), "rt", &mut ports)?;
         ports.sort();
         ports.dedup();
+        // Plain Rattle checks no arithmetic at run time, so the fake wraps, as rustc does
+        // without overflow checks. `#![dialect(Rust)]` modules panic instead; rustc applies one
+        // setting to the whole crate, so any such module turns the checks on for the port.
+        let mut rust_dialect = false;
         for path in &ports {
+            let source = read(path.to_str().context("port path is not UTF-8")?)?;
+            rust_dialect |= declares_rust_dialect(&source)
+                .with_context(|| format!("fake toolchain cannot read {}", path.display()))?;
             let relative = path
                 .strip_prefix("port/src")
                 .expect("port sources live under port/src");
-            let mut text = strip(&read(path.to_str().context("port path is not UTF-8")?)?)
+            let mut text = strip(&source)
                 .with_context(|| format!("fake toolchain cannot strip {}", path.display()))?;
             if path == Path::new(PORT) {
                 // On the first line, so rustc's line numbers still match the port.
@@ -77,6 +84,7 @@ impl Toolchain for Fake {
             stage,
             source,
             timeout: self.timeout,
+            overflow_checks: rust_dialect,
             binary: None,
         }))
     }
@@ -86,6 +94,7 @@ struct FakeStage {
     stage: TempDir,
     source: PathBuf,
     timeout: Duration,
+    overflow_checks: bool,
     binary: Option<PathBuf>,
 }
 
@@ -97,12 +106,17 @@ impl Staged for FakeStage {
             .path
             .join(format!("harness{}", env::consts::EXE_SUFFIX));
         let library = self.stage.path.join("libport.rlib");
+        let overflow_checks = if self.overflow_checks {
+            "overflow-checks=yes"
+        } else {
+            "overflow-checks=no"
+        };
         let compile = |command: &mut Command| {
             capture(
                 command.args([
                     "--edition=2024",
                     "-C",
-                    "overflow-checks=yes",
+                    overflow_checks,
                     "-C",
                     "panic=unwind",
                 ]),
@@ -152,6 +166,19 @@ impl Staged for FakeStage {
             Runtime::Fake,
         )
     }
+}
+
+// Whether a module declares `#![dialect(Rust)]`, which makes Rattle check its arithmetic.
+fn declares_rust_dialect(source: &str) -> Result<bool> {
+    let tokens = lexer::lex(source)?.tokens;
+    Ok(lexer::attributes(&tokens).iter().any(|attribute| {
+        let content = &tokens[attribute.open + 1..attribute.close];
+        attribute.inner
+            && content
+                .first()
+                .is_some_and(|name| name.is_keyword("dialect"))
+            && content.iter().any(|token| token.is_keyword("Rust"))
+    }))
 }
 
 // Only remove recognized attributes and clauses in function signatures. Keeping the
@@ -302,7 +329,7 @@ pub fn f(x: u8) -> u8
                 Outcome::Skip,
                 Outcome::Abort,
                 Outcome::Ok(Value::UInt(8)),
-                // Arithmetic overflow panics, which a Rattle build turns into SIGILL.
+                // `#![dialect(Rust)]` code panics on overflow, which Rattle turns into SIGILL.
                 Outcome::Abort,
                 Outcome::Ok(Value::UInt(10)),
             ]
@@ -448,6 +475,23 @@ pub fn f(x: u8) -> u8
                 ScalarType::U8
             ),
             [Outcome::Ok(Value::UInt(1))]
+        );
+    }
+
+    #[test]
+    fn plain_rattle_arithmetic_wraps_on_the_fake() {
+        let plain = fixture("pub fn f(x: u8) -> u8 { x + 1 }\n");
+        let mut staged = Fake::new(&WorkerConfig::new(WorkerKind::Fake))
+            .unwrap()
+            .stage(plain.path())
+            .unwrap();
+        let report = staged.build(BuildMode::Unproved).unwrap();
+        assert!(report.success, "{}", report.log);
+        assert_eq!(
+            staged
+                .run_cases(&["255".into(), "4".into()], ScalarType::U8)
+                .unwrap(),
+            [Outcome::Ok(Value::UInt(0)), Outcome::Ok(Value::UInt(5))]
         );
     }
 

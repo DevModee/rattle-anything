@@ -376,10 +376,15 @@ pub enum Outcome {
     Ok(Value),
     /// The guard refused the arguments.
     Skip,
-    /// The port panicked, including on arithmetic overflow (SIGILL).
+    /// The port panicked (SIGILL). Plain Rattle does not check arithmetic or indices at run
+    /// time: there an overflow is a proof obligation, and only `#![dialect(Rust)]` code panics.
     Abort,
-    /// The port overflowed its stack (SIGTRAP).
+    /// Rattle's runtime overflow (SIGTRAP): out of stack, a type too deep or too large, or out
+    /// of table space.
     Overflow,
+    /// The port died of this signal (SIGBUS, SIGFPE or SIGSEGV), as an unproved build may on
+    /// undefined behavior. It matches nothing.
+    Crash(i32),
     /// The invocation exceeded its deadline.
     Timeout,
 }
@@ -955,19 +960,20 @@ mod tests {
             Outcome::Abort,
             Outcome::Overflow,
             Outcome::Timeout,
+            Outcome::Crash(11),
         ];
         for (original, expected) in [
             (
                 OriginalOutcome::Ok(Value::UInt(3)),
-                [true, false, false, false, false, false, false],
+                [true, false, false, false, false, false, false, false],
             ),
             (
                 OriginalOutcome::Ok(Value::Bool(true)),
-                [false, false, true, false, false, false, false],
+                [false, false, true, false, false, false, false, false],
             ),
             (
                 OriginalOutcome::Error("exception".into()),
-                [false, false, false, true, true, false, false],
+                [false, false, false, true, true, false, false, false],
             ),
         ] {
             assert_eq!(port.map(|actual| actual.matches(&original)), expected);
@@ -985,6 +991,7 @@ mod tests {
             r#""abort""#,
             r#""overflow""#,
             r#""timeout""#,
+            r#"{"crash":11}"#,
         ]) {
             assert_eq!(serde_json::to_string(&actual).unwrap(), json);
             assert_eq!(serde_json::from_str::<Outcome>(json).unwrap(), actual);

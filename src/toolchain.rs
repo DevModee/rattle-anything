@@ -862,12 +862,14 @@ impl Harness {
         #[cfg(not(unix))]
         let signal = None;
         // Only the ways a port itself stops count as its outcome: on Rattle a panic is SIGILL
-        // and a stack overflow SIGTRAP; the fake's panic exits 101 and its stack overflow
-        // aborts with Rust's message. Anything else, such as SIGKILL or a missing stage, is
-        // not an answer from the port. Locally the signal itself is seen, so an ordinary exit
-        // 132 or 133 is not one; through the SSH shell a signal arrives as 128 + signal and
-        // cannot be told from such an exit, which the core-only port and generated harness
-        // have no way to make.
+        // and a runtime overflow (stack, type depth or size, table space) SIGTRAP; the fake's
+        // panic exits 101 and its stack overflow aborts with Rust's message. SIGBUS, SIGFPE
+        // and SIGSEGV are a crash, which an unproved build may have on undefined behavior and
+        // which matches nothing. Anything else, such as SIGKILL or a missing stage, is not an
+        // answer from the port. Locally the signal itself is seen, so an ordinary exit 132 or
+        // 133 is not one; through the SSH shell a signal arrives as 128 + signal and cannot be
+        // told from such an exit, which the core-only port and generated harness have no way
+        // to make.
         let outcome = match runtime {
             Runtime::Ssh => match code {
                 Some(255) => {
@@ -888,15 +890,18 @@ impl Harness {
                 Some(124) => Some(Outcome::Timeout),
                 Some(132) => Some(Outcome::Abort),
                 Some(133) => Some(Outcome::Overflow),
+                Some(code @ (135 | 136 | 139)) => Some(Outcome::Crash(code - 128)),
                 _ => None,
             },
             Runtime::Local => match signal {
                 Some(4) => Some(Outcome::Abort),
                 Some(5) => Some(Outcome::Overflow),
+                Some(signal @ (7 | 8 | 11)) => Some(Outcome::Crash(signal)),
                 _ => None,
             },
             Runtime::Fake => match (signal, code) {
                 (_, Some(101)) => Some(Outcome::Abort),
+                (Some(signal @ (7 | 8 | 11)), _) => Some(Outcome::Crash(signal)),
                 (Some(6), _) if stderr.contains("has overflowed its stack") => {
                     Some(Outcome::Overflow)
                 }
@@ -967,7 +972,7 @@ fn replay(
         outcomes.push(outcome);
         if matches!(
             outcome,
-            Outcome::Abort | Outcome::Overflow | Outcome::Timeout
+            Outcome::Abort | Outcome::Overflow | Outcome::Timeout | Outcome::Crash(_)
         ) {
             harness = None;
         }
@@ -1158,7 +1163,19 @@ done"#;
             [Outcome::Abort]
         );
         assert!(error("read -r x; kill -KILL $$", Runtime::Local).contains("without a response"));
-        assert!(error("read -r x; kill -SEGV $$", Runtime::Local).contains("without a response"));
+        assert_eq!(
+            run("read -r x; kill -SEGV $$", Runtime::Local).unwrap(),
+            [Outcome::Crash(11)]
+        );
+        assert_eq!(
+            run("read -r x; kill -FPE $$", Runtime::Local).unwrap(),
+            [Outcome::Crash(8)]
+        );
+        assert_eq!(
+            run("read -r x; exit 139", Runtime::Ssh).unwrap(),
+            [Outcome::Crash(11)]
+        );
+        assert!(error("read -r x; kill -TERM $$", Runtime::Local).contains("without a response"));
         assert!(error("read -r x; exit 1", Runtime::Local).contains("without a response"));
         // Locally only the signal counts, not an exit code that looks like one.
         assert!(error("read -r x; exit 132", Runtime::Local).contains("without a response"));

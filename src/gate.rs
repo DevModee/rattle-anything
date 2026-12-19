@@ -515,6 +515,7 @@ fn check_held_out(
         Outcome::Abort => "abort".into(),
         Outcome::Overflow => "overflow".into(),
         Outcome::Timeout => "timeout".into(),
+        Outcome::Crash(signal) => format!("crash (signal {signal})"),
     };
     detail.push_str(&format!(
         "\nfirst mismatch: {}({}): original {original}, port {port}",

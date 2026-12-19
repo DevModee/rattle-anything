@@ -231,6 +231,7 @@ fn compare(global: &Global, args: &CompareArgs, output: &mut impl Write) -> Resu
                 Outcome::Abort => "abort".into(),
                 Outcome::Overflow => "overflow".into(),
                 Outcome::Timeout => "timeout".into(),
+                Outcome::Crash(signal) => format!("crash (signal {signal})"),
             };
             writeln!(
                 output,
