@@ -234,9 +234,20 @@ fn forbidden(
             evidence: evidence.to_owned(),
         });
     };
+    let path_segment = |index: usize| {
+        tokens.get(index + 1).is_some_and(|next| next.text == "::")
+            || index
+                .checked_sub(1)
+                .is_some_and(|before| tokens[before].text == "::")
+    };
     for (index, token) in tokens.iter().enumerate() {
         match token.text {
-            "unsafe" | "extern" => add(token.line, token.text),
+            "unsafe" | "extern" | "std" | "r#std" | "macro_rules" => {
+                add(token.line, token.text.trim_start_matches("r#"));
+            }
+            "process" | "fs" | "env" | "r#process" | "r#fs" | "r#env" if path_segment(index) => {
+                add(token.line, token.text.trim_start_matches("r#"));
+            }
             "include" | "include_bytes" | "include_str" | "r#include" | "r#include_bytes"
             | "r#include_str"
                 if tokens.get(index + 1).is_some_and(|t| t.text == "!") =>
@@ -807,5 +818,28 @@ mod tests {
             ]
         );
         assert_eq!(check("\"cases.jsonl\"", "").len(), 1);
+    }
+
+    #[test]
+    fn std_paths_and_macro_definitions_are_forbidden() {
+        let port = "use std::fs;\nlet _ = ::core::env::args;\nprocess::exit(0);\n\
+                    macro_rules! c { ($m:ident) => { $m!(\"x\") } }\nlet env = 1; let fs = env;\n";
+        let evidence: Vec<_> = check(port, "")
+            .into_iter()
+            .map(|finding| {
+                assert_eq!(finding.kind, FindingKind::Forbidden);
+                (finding.line, finding.evidence)
+            })
+            .collect();
+        assert_eq!(
+            evidence,
+            [
+                (1, "std".to_owned()),
+                (1, "fs".to_owned()),
+                (2, "env".to_owned()),
+                (3, "process".to_owned()),
+                (4, "macro_rules".to_owned()),
+            ]
+        );
     }
 }
