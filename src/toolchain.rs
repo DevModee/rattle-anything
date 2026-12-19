@@ -3,6 +3,7 @@
 pub mod fake;
 pub mod ssh;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -14,8 +15,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::manifest::{Checked, WorkerConfig, WorkerKind};
-use crate::model::{Outcome, ScalarType};
+use crate::manifest::{Checked, Manifest, WorkerConfig, WorkerKind};
+use crate::model::{CONTRACTS_FILE, ContractSet, Outcome, ScalarType};
+use crate::scaffold;
 
 /// A replay result using the shared behavior comparison type.
 pub use crate::model::Outcome as PortOutcome;
@@ -314,28 +316,20 @@ impl Drop for TempDir {
     }
 }
 
+// Generated files are staged only when they equal what `scaffold` renders for the project's
+// manifest and contracts, so a hand-edited BUILD, MODULE or harness cannot reach a real build.
 fn snapshot(workspace: &Path, destination: &Path, rattle_root: &Path) -> Result<Vec<PathBuf>> {
     let workspace = workspace_root(workspace)?;
-    let mut paths: Vec<PathBuf> = [
-        "MODULE.bazel",
-        ".bazelrc",
-        ".bazelversion",
-        "port/BUILD.bazel",
-        "guard/BUILD.bazel",
-        "harness/BUILD.bazel",
-        PORT,
-        GUARD,
-        HARNESS,
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .collect();
+    let generated = generated_files(&workspace)?;
+    let mut paths: Vec<PathBuf> = generated
+        .keys()
+        .map(PathBuf::from)
+        .chain([PathBuf::from(PORT)])
+        .collect();
     for (directory, extension) in [
         ("port/src", "rt"),
         ("port/specs", "antt"),
         ("port/proofs", "antt"),
-        ("guard/specs", "antt"),
-        ("guard/proofs", "antt"),
     ] {
         let relative = Path::new(directory);
         checked_tree(&workspace, relative, extension, &mut paths)?;
@@ -345,9 +339,16 @@ fn snapshot(workspace: &Path, destination: &Path, rattle_root: &Path) -> Result<
     let rattle_root = rattle_root.to_str().context("Rattle root is not UTF-8")?;
     for path in &paths {
         let mut bytes = read_workspace_file(&workspace, path)?;
+        if let Some(expected) = path.to_str().and_then(|key| generated.get(key)) {
+            ensure!(
+                bytes == expected.as_bytes(),
+                "{} differs from the generated workspace; run `rattle-anything scaffold --force`",
+                path.display()
+            );
+        }
         if path == Path::new("MODULE.bazel") || path == Path::new(".bazelrc") {
             bytes = String::from_utf8(bytes)?
-                .replace("@RATTLE_ROOT@", rattle_root)
+                .replace(scaffold::RATTLE_ROOT, rattle_root)
                 .into_bytes();
         }
         let target = destination.join(path);
@@ -355,6 +356,22 @@ fn snapshot(workspace: &Path, destination: &Path, rattle_root: &Path) -> Result<
         fs::write(&target, bytes).with_context(|| format!("writing {}", target.display()))?;
     }
     Ok(paths)
+}
+
+// Renders the files `scaffold` owns from the manifest and contracts beside the workspace.
+fn generated_files(workspace: &Path) -> Result<BTreeMap<String, String>> {
+    let project = workspace
+        .parent()
+        .context("the workspace has no project directory")?;
+    let manifest = Manifest::load(project)?;
+    let contracts = if project.join(CONTRACTS_FILE).exists() {
+        ContractSet::load(project)?
+    } else {
+        ContractSet::default()
+    };
+    let mut files = scaffold::render(&manifest.func, &manifest.sig, &contracts)?;
+    files.retain(|path, _| !scaffold::is_user_owned(path));
+    Ok(files)
 }
 
 fn workspace_root(workspace: &Path) -> Result<PathBuf> {

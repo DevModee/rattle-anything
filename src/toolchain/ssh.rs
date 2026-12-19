@@ -321,6 +321,7 @@ impl Staged for SshStage {
 mod tests {
     use super::*;
     use crate::manifest::Checked;
+    use crate::scaffold;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -334,21 +335,29 @@ mod tests {
 
     fn workspace(project: &Path) -> PathBuf {
         let workspace = project.join("rattle");
-        for (path, contents) in [
-            ("MODULE.bazel", "@RATTLE_ROOT@"),
-            (".bazelrc", "@RATTLE_ROOT@/user.bazelrc"),
-            (".bazelversion", "9.3.1"),
-            ("port/BUILD.bazel", ""),
-            ("guard/BUILD.bazel", ""),
-            ("harness/BUILD.bazel", ""),
-            ("port/src/lib.rt", ""),
-            ("guard/src/lib.rt", ""),
-            ("harness/src/main.rs", ""),
+        fs::create_dir_all(project).unwrap();
+        fs::write(
+            project.join("rattle-anything.toml"),
+            "lang = \"python\"\nfile = \"max.py\"\nfn = \"max\"\nsig = \"(x: u8, y: u8) -> u8\"\n",
+        )
+        .unwrap();
+        let generated = scaffold::render(
+            "max",
+            &"(x: u8, y: u8) -> u8".parse().unwrap(),
+            &Default::default(),
+        )
+        .unwrap();
+        let extra = [
             ("port/specs/nested/Fact.antt", "nested spec"),
-            ("guard/proofs/Lib.antt", "guard proof"),
             ("port/src/secret.py", "must stay local"),
+            ("guard/specs/Stray.antt", "not generated"),
             ("cases.jsonl", "must stay local"),
-        ] {
+        ];
+        for (path, contents) in generated
+            .iter()
+            .map(|(path, contents)| (path.as_str(), contents.as_str()))
+            .chain(extra)
+        {
             let file = workspace.join(path);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, contents).unwrap();
@@ -466,6 +475,24 @@ mod tests {
     }
 
     #[test]
+    fn refuses_generated_files_that_differ_from_scaffold() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = workspace(temp.path());
+        let config = worker(temp.path());
+        assert!(plan(&config, &workspace).is_ok());
+        for path in ["harness/BUILD.bazel", "MODULE.bazel", "guard/src/lib.rt"] {
+            let file = workspace.join(path);
+            let original = fs::read_to_string(&file).unwrap();
+            fs::write(&file, format!("{original}\n# edited\n")).unwrap();
+            let error = plan(&config, &workspace).err().unwrap().to_string();
+            assert!(error.contains(path), "{error}");
+            fs::write(&file, original).unwrap();
+        }
+        fs::remove_file(workspace.join("harness/BUILD.bazel")).unwrap();
+        assert!(plan(&config, &workspace).is_err());
+    }
+
+    #[test]
     fn stages_readonly_allowlisted_sources_and_checks_digest_and_containment() {
         let temp = tempfile::tempdir().unwrap();
         let workspace = workspace(temp.path());
@@ -478,20 +505,18 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         let source = good.remote_dir.join("source");
-        assert_eq!(
-            fs::read_to_string(source.join("MODULE.bazel")).unwrap(),
-            "/opt/rattle"
-        );
-        assert_eq!(
-            fs::read_to_string(source.join(".bazelrc")).unwrap(),
-            "/opt/rattle/user.bazelrc"
-        );
+        for file in ["MODULE.bazel", ".bazelrc"] {
+            let staged = fs::read_to_string(source.join(file)).unwrap();
+            assert!(staged.contains("/opt/rattle"), "{staged}");
+            assert!(!staged.contains(scaffold::RATTLE_ROOT), "{staged}");
+        }
         assert_eq!(
             fs::read_to_string(source.join("port/specs/nested/Fact.antt")).unwrap(),
             "nested spec"
         );
         assert!(source.join("guard/proofs/Lib.antt").is_file());
         assert!(!source.join("port/src/secret.py").exists());
+        assert!(!source.join("guard/specs/Stray.antt").exists());
         assert!(!source.join("cases.jsonl").exists());
         assert_eq!(
             fs::metadata(source.join("port/src/lib.rt"))
