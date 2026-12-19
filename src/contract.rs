@@ -17,6 +17,9 @@ use crate::scaffold::{self, AUTO_LIB_ANTT, GUARD_LIB, PORT_LIB, PORT_PROOFS_LIB,
 /// Port specs directory relative to `rattle/`.
 pub const PORT_SPECS_DIR: &str = "port/specs";
 
+/// Port sources directory relative to `rattle/`.
+const PORT_SRC_DIR: &str = "port/src";
+
 /// Summary of an `accept` run for human and JSON output.
 #[derive(Debug, Clone, Serialize)]
 pub struct AcceptReport {
@@ -141,6 +144,7 @@ pub fn verify_frozen(dir: &Path) -> Result<()> {
         fs::read_to_string(&lib_path).with_context(|| format!("reading {}", lib_path.display()))?;
     let parsed = parse_target_fn(&lib_text, &manifest.func, &manifest.sig)
         .with_context(|| format!("checking {}", lib_path.display()))?;
+    check_single_definition(dir, &manifest.func)?;
 
     ensure!(
         parsed.clause_lines == expected_lines,
@@ -231,6 +235,8 @@ where
     let lib_text = String::from_utf8(lib_original.clone())
         .with_context(|| format!("{} is not valid UTF-8", lib_path.display()))?;
     let lib_new = rewrite_port_clauses(&lib_text, &manifest.func, &manifest.sig, &clause_lines)
+        .with_context(|| format!("refusing to edit {}", lib_path.display()))?;
+    check_single_definition(dir, &manifest.func)
         .with_context(|| format!("refusing to edit {}", lib_path.display()))?;
 
     let guard_path = workspace.join(GUARD_LIB);
@@ -461,14 +467,20 @@ struct LexState {
     block_comment_depth: usize,
     in_string: bool,
     raw_string_hashes: Option<usize>,
+    brace_depth: usize,
 }
 
 impl LexState {
     fn is_top_level(&self) -> bool {
-        self.block_comment_depth == 0 && !self.in_string && self.raw_string_hashes.is_none()
+        self.block_comment_depth == 0
+            && !self.in_string
+            && self.raw_string_hashes.is_none()
+            && self.brace_depth == 0
     }
 
-    fn advance_line(&mut self, line: &str) {
+    /// Advances over one line, appending its code (without comments, strings and char
+    /// literals) to `code` and tracking brace depth.
+    fn advance_line(&mut self, line: &str, code: &mut Vec<u8>) {
         let bytes = line.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
@@ -539,13 +551,108 @@ impl LexState {
             if bytes[i] == b'\'' {
                 // Skip char literals like `'"'` or `'\''` so they don't toggle string state.
                 if let Some(skip) = char_literal_len(&line[i..]) {
+                    code.push(b' ');
                     i += skip;
                     continue;
                 }
             }
+            match bytes[i] {
+                b'{' => self.brace_depth += 1,
+                b'}' => self.brace_depth = self.brace_depth.saturating_sub(1),
+                _ => {}
+            }
+            code.push(bytes[i]);
+            i += 1;
+        }
+        code.push(b'\n');
+    }
+}
+
+/// Returns `source` with comments, strings and char literals removed.
+fn code_only(source: &str) -> String {
+    let mut state = LexState::default();
+    let mut code = Vec::with_capacity(source.len());
+    for line in split_lines(source) {
+        state.advance_line(line.text, &mut code);
+    }
+    String::from_utf8_lossy(&code).into_owned()
+}
+
+/// Splits code into identifier tokens (raw `r#name` reads as `name`) and punctuation bytes.
+fn code_tokens(code: &str) -> Vec<&str> {
+    let bytes = code.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else if is_ident_byte(b) || b >= 0x80 {
+            if bytes[i..].starts_with(b"r#") && bytes.get(i + 2).is_some_and(|&n| is_ident_byte(n))
+            {
+                i += 2;
+            }
+            let start = i;
+            while i < bytes.len() && (is_ident_byte(bytes[i]) || bytes[i] >= 0x80) {
+                i += 1;
+            }
+            tokens.push(&code[start..i]);
+        } else {
+            tokens.push(&code[i..i + 1]);
             i += 1;
         }
     }
+    tokens
+}
+
+/// Refuses port sources unless `fn <func>` is defined exactly once across
+/// `rattle/port/src/**/*.rt` and no `use` item brings another `<func>` into scope.
+fn check_single_definition(dir: &Path, func: &str) -> Result<()> {
+    let src_dir = dir.join(WORKSPACE_DIR).join(PORT_SRC_DIR);
+    let mut files = Vec::new();
+    collect_rt_files(&src_dir, &mut files)?;
+    let mut definitions = 0usize;
+    for path in &files {
+        let source =
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let code = code_only(&source);
+        let tokens = code_tokens(&code);
+        let shown = path.strip_prefix(dir).unwrap_or(path).display();
+        for (index, pair) in tokens.windows(2).enumerate() {
+            if pair == ["fn", func] {
+                definitions += 1;
+            }
+            if pair[0] == "use" {
+                let statement = tokens[index + 1..].iter().take_while(|&&t| t != ";");
+                ensure!(
+                    !statement.into_iter().any(|&t| t == func),
+                    "{shown}: `use` items naming `{func}` are not allowed"
+                );
+            }
+        }
+    }
+    ensure!(
+        definitions == 1,
+        "expected exactly one `fn {func}` across {WORKSPACE_DIR}/{PORT_SRC_DIR}/**/*.rt, found {definitions}"
+    );
+    Ok(())
+}
+
+fn collect_rt_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries = fs::read_dir(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_rt_files(&path, files)?;
+        } else if path.extension().is_some_and(|ext| ext == "rt") {
+            files.push(path);
+        }
+    }
+    Ok(())
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -629,6 +736,7 @@ fn parse_target_fn(source: &str, func: &str, expected_sig: &Sig) -> Result<Parse
     let lines = split_lines(source);
     let mut state = LexState::default();
     let mut matches = Vec::new();
+    let mut code = Vec::new();
 
     for (idx, line) in lines.iter().enumerate() {
         if state.is_top_level()
@@ -636,7 +744,7 @@ fn parse_target_fn(source: &str, func: &str, expected_sig: &Sig) -> Result<Parse
         {
             matches.push((idx, sig_offset));
         }
-        state.advance_line(line.text);
+        state.advance_line(line.text, &mut code);
     }
 
     ensure!(
@@ -649,6 +757,17 @@ fn parse_target_fn(source: &str, func: &str, expected_sig: &Sig) -> Result<Parse
     );
 
     let (header_idx, sig_offset) = matches[0];
+    let attributes = lines[..header_idx]
+        .iter()
+        .rev()
+        .map(|line| line.text.trim())
+        .take_while(|text| text.starts_with("#["));
+    for attribute in attributes {
+        ensure!(
+            !attribute.starts_with("#[cfg"),
+            "`pub fn {func}` must not be conditionally compiled ({attribute})"
+        );
+    }
     let header_line = &lines[header_idx];
     let after_name = &header_line.text[sig_offset..];
     ensure!(
@@ -1006,6 +1125,25 @@ mod tests {
             "pub fn max(x: u8, y: u8) -> u8\n    ensures {\n        result ≡ max x y\n    }\n{\n    if x < y { y } else { x }\n}\n",
             // Missing body
             "pub fn max(x: u8, y: u8) -> u8;\n",
+            // Unindented decoy inside a module next to an unrecognized real definition
+            concat!(
+                "mod decoy {\n",
+                "pub fn max(x: u8, y: u8) -> u8 {\n    x\n}\n",
+                "}\n",
+                "pub  fn max(x: u8, y: u8) -> u8 { if x < y { y } else { x } }\n",
+            ),
+            // Decoy at top level beside a crate-visible real definition
+            concat!(
+                "pub fn max(x: u8, y: u8) -> u8 {\n    x\n}\n",
+                "mod real {\n    pub(crate) fn r#max(x: u8, y: u8) -> u8 { x }\n}\n",
+            ),
+            // Re-export of another definition
+            concat!(
+                "pub fn max(x: u8, y: u8) -> u8 {\n    x\n}\n",
+                "pub use self::other::max as _;\n",
+            ),
+            // Conditionally compiled target
+            "#[cfg(test)]\npub fn max(x: u8, y: u8) -> u8 {\n    x\n}\n",
         ];
 
         for bad in bad_ports {
@@ -1113,6 +1251,21 @@ mod tests {
         )
         .unwrap();
         assert!(verify_frozen(temp.path()).is_err());
+    }
+
+    #[test]
+    fn verify_frozen_refuses_a_second_definition_in_another_source_file() {
+        let temp = proved_max();
+        verify_frozen(temp.path()).unwrap();
+        let extra = temp.path().join(WORKSPACE_DIR).join("port/src/extra.rt");
+        fs::write(&extra, "// fn max in a comment is fine\nfn helper() {}\n").unwrap();
+        verify_frozen(temp.path()).unwrap();
+        fs::write(&extra, "fn max(x: u8, y: u8) -> u8 {\n    x\n}\n").unwrap();
+        let error = verify_frozen(temp.path()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("exactly one `fn max`"),
+            "{error:#}"
+        );
     }
 
     #[test]
