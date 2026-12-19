@@ -1,8 +1,19 @@
-# rattle-anything
+<p align="center">
+  <img src="docs/assets/logo.png" width="140" height="140" alt="The rattle-anything mark: a checkmark ending in rattle segments">
+</p>
 
-**Port it. Compare it. Prove it.**
+<h1 align="center">rattle-anything</h1>
 
-Unofficial. Not affiliated with or endorsed by Anthropic.
+<p align="center"><b>Port it. Compare it. Prove it.</b></p>
+
+<p align="center">
+<a href="https://github.com/fatihuzuntas/rattle-anything/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/fatihuzuntas/rattle-anything/ci.yml?branch=main&style=flat&colorA=111111&colorB=d9a441&label=CI" alt="CI status"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-111111?style=flat&colorA=111111&colorB=d9a441" alt="MIT license"></a>
+<a href="https://github.com/fatihuzuntas/rattle-anything/stargazers"><img src="https://img.shields.io/github/stars/fatihuzuntas/rattle-anything?style=flat&colorA=111111&colorB=d9a441&label=stars" alt="GitHub stars"></a>
+<a href="https://github.com/anthropics/rattle"><img src="https://img.shields.io/badge/for-Rattle-111111?style=flat&colorA=111111&colorB=d9a441" alt="Built for Rattle"></a>
+</p>
+
+<p align="center"><sub>Unofficial. Not affiliated with or endorsed by Anthropic.</sub></p>
 
 rattle-anything is a small Rust CLI for porting one pure function to [Rattle](https://github.com/anthropics/rattle) and checking the port. You record the original function (Python, or any executable that speaks the JSONL case protocol), write the port by hand, replay recorded and held-out inputs against it, mine the recording for candidate `requires`/`ensures` clauses, install the ones you accept, and have Rattle prove them.
 
