@@ -596,6 +596,9 @@ fn compute_pinning_slices(sig: &Sig, inputs: &[&[Value]], clauses: &[Clause]) ->
         }
     }
 
+    // A parsed `ensures` the engine cannot evaluate, such as a disjunction of intervals, is
+    // ignored like an unparsed one and counted as opaque too.
+    let mut unanalysed = vec![false; ensures_preds.len()];
     let mut pinned = 0usize;
     for args in inputs {
         if args.len() != sig.params().len() {
@@ -610,9 +613,10 @@ fn compute_pinning_slices(sig: &Sig, inputs: &[&[Value]], clauses: &[Clause]) ->
         }
 
         let mut allowed = ResultSet::full(sig.result());
-        for pred in &ensures_preds {
-            if let Some(constraint) = eval_ensures_pred(pred, args, sig.result()) {
-                allowed = allowed.intersect(constraint);
+        for (index, pred) in ensures_preds.iter().enumerate() {
+            match eval_ensures_pred(pred, args, sig.result()) {
+                Some(constraint) => allowed = allowed.intersect(constraint),
+                None => unanalysed[index] = true,
             }
             if allowed.is_empty() {
                 break;
@@ -627,7 +631,7 @@ fn compute_pinning_slices(sig: &Sig, inputs: &[&[Value]], clauses: &[Clause]) ->
     Pinning {
         pinned,
         total: inputs.len(),
-        opaque_clauses,
+        opaque_clauses: opaque_clauses + unanalysed.iter().filter(|&&skipped| skipped).count(),
     }
 }
 
@@ -1738,6 +1742,17 @@ mod tests {
         let pin = compute_pinning(&sig, &cases, &opaque.clauses);
         assert_eq!(pin.pinned, 0);
         assert_eq!(pin.total, cases.len());
+        assert_eq!(pin.opaque_clauses, 1);
+
+        // A disjunction of intervals parses, but the engine cannot evaluate it.
+        let intervals = vec![Clause::candidate(
+            "either",
+            ClauseKind::Ensures,
+            "x ≤ result ⊎ y ≤ result",
+            0,
+        )];
+        assert!(!is_clause_opaque(&sig, &intervals[0]));
+        let pin = compute_pinning(&sig, &cases, &intervals);
         assert_eq!(pin.opaque_clauses, 1);
 
         // Vacuous `requires { 0 ≡ 1 }` must never claim to pin ok inputs.
