@@ -1,0 +1,28 @@
+# rattle-anything
+
+> Unofficial Rust CLI for porting one pure function to Rattle (Anthropic's verified, Rust-like language) and checking the port: record the original's behaviour, replay recorded and held-out inputs against a hand-written Rattle port, infer candidate requires/ensures contracts from the recording, accept them, and have Rattle prove them on an x86-64 Linux worker. Not affiliated with or endorsed by Anthropic. MIT licensed.
+
+Scope: pure deterministic functions over u8, u16, u32, u64 and bool, with one to three arguments. On machines without a Rattle worker, a fake toolchain compiles the port with rustc and replays it, but always reports "SIMULATED — nothing was proved". Only a real Rattle worker can report "verification: proved", and equivalence with the original is never proved, only tested.
+
+Quick start: `cargo install --git https://github.com/fatihuzuntas/rattle-anything`, then `rattle-anything selftest` (needs rustc and python3 on PATH). Commands: init, record, scaffold, compare, infer, accept, prove, gate, doctor, selftest. Exit codes: 0 pass, 1 check failed, 2 usage/config, 3 worker unavailable.
+
+## Docs
+
+- [README](https://raw.githubusercontent.com/fatihuzuntas/rattle-anything/main/README.md): overview, install, commands, what is and isn't proved
+- [How it works](https://raw.githubusercontent.com/fatihuzuntas/rattle-anything/main/docs/how-it-works.md): workspace layout, harness protocol, gate checks, contract inference
+- [Honesty](https://raw.githubusercontent.com/fatihuzuntas/rattle-anything/main/docs/honesty.md): the verification statuses and exactly what each one claims
+- [Worker setup](https://raw.githubusercontent.com/fatihuzuntas/rattle-anything/main/docs/worker-setup.md): configuring a local or ssh Rattle worker
+
+## Agent skill
+
+- [SKILL.md](https://raw.githubusercontent.com/fatihuzuntas/rattle-anything/main/skills/rattle-anything/SKILL.md): step-by-step instructions for a coding agent porting a function with rattle-anything
+
+## Examples
+
+- [Examples](https://raw.githubusercontent.com/fatihuzuntas/rattle-anything/main/examples/README.md): honest ports (max, max64, div) and the cheats the gate must reject
+
+## Optional
+
+- [Third-party notices](https://raw.githubusercontent.com/fatihuzuntas/rattle-anything/main/THIRD_PARTY_NOTICES.md): rust-anything (MIT) adaptations and Rattle (Apache-2.0) attribution
+- [Rattle](https://github.com/anthropics/rattle): the language and verified compiler this tool drives
+- [rust-anything](https://github.com/erkamyaman/rust-anything): sister project for porting to Rust
