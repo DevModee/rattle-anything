@@ -1,4 +1,862 @@
-//! Toolchain backends (stub).
+//! Staging, building and replaying a port on the selected worker.
 
 pub mod fake;
 pub mod ssh;
+
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::manifest::{Checked, WorkerConfig, WorkerKind};
+use crate::model::{Outcome, ScalarType, Value};
+
+/// A replay result using the shared behavior comparison type.
+pub use crate::model::Outcome as PortOutcome;
+
+/// Selects the build target and the verification it can establish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuildMode {
+    /// Build the complete verified harness.
+    Proved,
+    /// Build the fast harness for behavioral comparison.
+    Unproved,
+    /// Check matching functions in the port's development target.
+    Trial {
+        /// Function prefix passed to Rattle.
+        only: String,
+    },
+}
+
+/// Output of a single build attempt.
+#[derive(Debug)]
+pub struct BuildReport {
+    /// Process exit status interpreted as build success or failure.
+    pub success: bool,
+    /// Captured build output.
+    pub log: String,
+    /// Rattle's open-goal diagnostics as printed by the build.
+    pub open_goals: String,
+    /// True only on successful full harness builds on real workers.
+    pub real_proved: bool,
+    /// Identifies the staged workspace used to build the harness.
+    pub build_id: String,
+    /// Bazel checked-proof setting, when Bazel was used.
+    pub checked: Option<Checked>,
+}
+
+/// A configured backend used by compare, prove and gate.
+pub trait Toolchain {
+    /// Takes a fresh snapshot of the generated `rattle/` workspace.
+    fn stage(&self, workspace: &Path) -> Result<Box<dyn Staged>>;
+}
+
+/// An isolated staged workspace. A failed build or trial clears any replay target.
+pub trait Staged {
+    /// Builds the requested target and captures its diagnostics.
+    fn build(&mut self, mode: BuildMode) -> Result<BuildReport>;
+
+    /// Replays newline-free decimal case lines through the most recent runnable build.
+    ///
+    /// `result` supplies the result type, including whether decimal 0/1 denotes a bool.
+    /// A crash or case timeout consumes that case and restarts before the next one.
+    /// Transport errors and malformed harness responses abort the replay.
+    fn run_cases(&self, lines: &[String], result: ScalarType) -> Result<Vec<PortOutcome>>;
+}
+
+/// Validates a resolved worker configuration and constructs its backend.
+pub fn for_worker(config: &WorkerConfig) -> Result<Box<dyn Toolchain>> {
+    config.validate()?;
+    Ok(match config.kind {
+        WorkerKind::Fake => Box::new(fake::Fake::new(config)?),
+        WorkerKind::Local => Box::new(Local::new(config)?),
+        WorkerKind::Ssh => Box::new(ssh::Ssh::new(config)?),
+    })
+}
+
+/// An unavailable worker, transport failure or command deadline.
+///
+/// CLI callers can downcast to this error to return `crate::cli::EXIT_WORKER`.
+#[derive(Debug)]
+pub struct WorkerUnavailable(String);
+
+impl std::fmt::Display for WorkerUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WorkerUnavailable {}
+
+/// Encodes the case's scalars for the harness. Booleans use decimal 0 or 1.
+pub fn case_line(args: &[Value]) -> String {
+    args.iter()
+        .map(|value| match value {
+            Value::UInt(value) => value.to_string(),
+            Value::Bool(value) => u8::from(*value).to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const BAZEL_UNAVAILABLE: i32 = 125;
+const PORT: &str = "port/src/lib.rt";
+const GUARD: &str = "guard/src/lib.rt";
+const HARNESS: &str = "harness/src/main.rs";
+
+impl BuildMode {
+    fn bazel_args(&self, checked: Checked) -> Result<(&'static str, Vec<String>)> {
+        let (verb, target) = match self {
+            Self::Proved => ("build", "//harness:harness"),
+            Self::Unproved => ("build", "//harness:harness.fast"),
+            Self::Trial { only } => {
+                ensure!(
+                    !only.is_empty()
+                        && only
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+                    "invalid trial function prefix {only:?}"
+                );
+                ("run", "//port:port.dev")
+            }
+        };
+        let mut args = vec![
+            "--lockfile_mode=off".into(),
+            "--color=no".into(),
+            "--curses=no".into(),
+            "--define".into(),
+            format!("checked={}", checked.as_str()),
+            target.into(),
+        ];
+        if let Self::Trial { only } = self {
+            args.extend(["--".into(), "--only".into(), only.clone()]);
+        }
+        Ok((verb, args))
+    }
+
+    fn binary(&self, output: &Path) -> Option<PathBuf> {
+        let target = match self {
+            Self::Proved => "harness",
+            Self::Unproved => "harness.fast",
+            Self::Trial { .. } => return None,
+        };
+        Some(output.join("bazel-bin/harness").join(target))
+    }
+}
+
+impl BuildReport {
+    fn new(output: &Output, mode: &BuildMode, id: &str, checked: Option<Checked>) -> Self {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let log = if !stdout.is_empty() && !stdout.ends_with('\n') && !stderr.is_empty() {
+            format!("{stdout}\n{stderr}")
+        } else {
+            format!("{stdout}{stderr}")
+        };
+        let success = output.status.success();
+        Self {
+            success,
+            open_goals: if checked.is_some() {
+                open_goals(&log)
+            } else {
+                String::new()
+            },
+            log,
+            real_proved: success && checked.is_some() && *mode == BuildMode::Proved,
+            build_id: id.to_owned(),
+            checked,
+        }
+    }
+}
+
+// Keep the original lines and their indented context from Rattle's diagnostics.
+fn open_goals(log: &str) -> String {
+    let mut goals = String::new();
+    let mut in_goal = false;
+    for line in log.lines() {
+        let text = line.trim_start();
+        let lower = text.to_ascii_lowercase();
+        let goal = ["goal ", "open goal", "unproved goal", "unsolved goal"]
+            .iter()
+            .any(|marker| lower.starts_with(marker) || lower.contains(&format!(" {marker}")));
+        in_goal = goal || (in_goal && line.len() > text.len());
+        if in_goal {
+            goals.push_str(line);
+            goals.push('\n');
+        }
+    }
+    goals
+}
+
+/// The real backend for an already bootstrapped Rattle checkout on this machine.
+pub struct Local {
+    config: WorkerConfig,
+}
+
+impl Local {
+    /// Validates the configuration for the local backend.
+    pub fn new(config: &WorkerConfig) -> Result<Self> {
+        config.validate()?;
+        ensure!(config.kind == WorkerKind::Local, "expected a local worker");
+        Ok(Self {
+            config: config.clone(),
+        })
+    }
+}
+
+impl Toolchain for Local {
+    fn stage(&self, workspace: &Path) -> Result<Box<dyn Staged>> {
+        let root = self
+            .config
+            .rattle_root
+            .as_deref()
+            .context("local worker needs rattle_root")?;
+        if !root.join("MODULE.bazel").is_file() {
+            return Err(
+                WorkerUnavailable(format!("Rattle module missing at {}", root.display())).into(),
+            );
+        }
+        let stage = TempDir::new_in(self.config.workdir.as_deref())?;
+        snapshot(workspace, &stage.path.join("source"), root)?;
+        let output = stage.path.join("build");
+        fs::create_dir(&output)?;
+        Ok(Box::new(LocalStage {
+            stage,
+            output,
+            timeout: Duration::from_secs(self.config.timeout_s),
+            checked: self.config.checked,
+            binary: None,
+        }))
+    }
+}
+
+struct LocalStage {
+    stage: TempDir,
+    output: PathBuf,
+    timeout: Duration,
+    checked: Checked,
+    binary: Option<PathBuf>,
+}
+
+impl Staged for LocalStage {
+    fn build(&mut self, mode: BuildMode) -> Result<BuildReport> {
+        self.binary = None;
+        let (verb, args) = mode.bazel_args(self.checked)?;
+        let mut command = Command::new("bazel");
+        command
+            .arg("--batch")
+            .arg(format!(
+                "--output_base={}/bazel-output",
+                self.output.display()
+            ))
+            .arg(verb)
+            .arg(format!("--symlink_prefix={}/bazel-", self.output.display()))
+            .args(args)
+            .current_dir(self.stage.path.join("source"));
+        let output = capture(&mut command, self.timeout, None)?;
+        let report = BuildReport::new(&output, &mode, &self.stage.id, Some(self.checked));
+        if report.success {
+            self.binary = mode.binary(&self.output);
+        }
+        Ok(report)
+    }
+
+    fn run_cases(&self, lines: &[String], result: ScalarType) -> Result<Vec<PortOutcome>> {
+        let binary = self
+            .binary
+            .as_ref()
+            .context("build a runnable harness first")?;
+        replay(
+            || Command::new(binary),
+            lines,
+            result,
+            self.timeout,
+            Runtime::Local,
+        )
+    }
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+fn nonce() -> String {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let counter = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    format!("{time:x}-{:x}-{counter:x}", std::process::id())
+}
+
+struct TempDir {
+    path: PathBuf,
+    id: String,
+}
+
+impl TempDir {
+    fn new_in(parent: Option<&Path>) -> Result<Self> {
+        let parent = parent.map_or_else(std::env::temp_dir, Path::to_path_buf);
+        let parent = parent
+            .canonicalize()
+            .with_context(|| format!("resolving {}", parent.display()))?;
+        let id = format!("rattle-anything-{}", nonce());
+        let path = parent.join(&id);
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&path)
+            .with_context(|| format!("creating {}", path.display()))?;
+        Ok(Self { path, id })
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn snapshot(workspace: &Path, destination: &Path, rattle_root: &Path) -> Result<Vec<PathBuf>> {
+    let workspace = workspace_root(workspace)?;
+    let mut paths: Vec<PathBuf> = [
+        "MODULE.bazel",
+        ".bazelrc",
+        ".bazelversion",
+        "port/BUILD.bazel",
+        "guard/BUILD.bazel",
+        "harness/BUILD.bazel",
+        PORT,
+        GUARD,
+        HARNESS,
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    for (directory, extension) in [
+        ("port/src", "rt"),
+        ("port/specs", "antt"),
+        ("port/proofs", "antt"),
+        ("guard/specs", "antt"),
+        ("guard/proofs", "antt"),
+    ] {
+        let relative = Path::new(directory);
+        checked_tree(&workspace, relative, extension, &mut paths)?;
+    }
+    paths.sort();
+    paths.dedup();
+    let rattle_root = rattle_root.to_str().context("Rattle root is not UTF-8")?;
+    for path in &paths {
+        let mut bytes = read_workspace_file(&workspace, path)?;
+        if path == Path::new("MODULE.bazel") || path == Path::new(".bazelrc") {
+            bytes = String::from_utf8(bytes)?
+                .replace("@RATTLE_ROOT@", rattle_root)
+                .into_bytes();
+        }
+        let target = destination.join(path);
+        fs::create_dir_all(target.parent().expect("snapshot file has a parent"))?;
+        fs::write(&target, bytes).with_context(|| format!("writing {}", target.display()))?;
+    }
+    Ok(paths)
+}
+
+fn workspace_root(workspace: &Path) -> Result<PathBuf> {
+    ensure!(
+        !workspace
+            .components()
+            .any(|component| component == Component::ParentDir),
+        "workspace path must not contain '..': {}",
+        workspace.display()
+    );
+    let metadata = fs::symlink_metadata(workspace)
+        .with_context(|| format!("inspecting workspace {}", workspace.display()))?;
+    ensure!(
+        metadata.is_dir(),
+        "workspace is not a directory: {}",
+        workspace.display()
+    );
+    Ok(workspace.canonicalize()?)
+}
+
+fn read_workspace_file(workspace: &Path, relative: &Path) -> Result<Vec<u8>> {
+    let mut path = workspace.to_owned();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(part) = component else {
+            bail!("invalid workspace path {}", relative.display());
+        };
+        path.push(part);
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("inspecting {}", path.display()))?;
+        if components.peek().is_some() {
+            ensure!(
+                metadata.is_dir(),
+                "not a regular workspace directory: {}",
+                path.display()
+            );
+        } else {
+            ensure!(
+                metadata.is_file(),
+                "not a regular workspace file: {}",
+                path.display()
+            );
+        }
+    }
+    ensure!(
+        path.canonicalize()?.starts_with(workspace),
+        "file escaped the workspace: {}",
+        path.display()
+    );
+    fs::read(&path).with_context(|| format!("reading {}", path.display()))
+}
+
+fn checked_tree(
+    workspace: &Path,
+    relative: &Path,
+    extension: &str,
+    paths: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let path = workspace.join(relative);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("inspecting {}", path.display())),
+    };
+    ensure!(
+        metadata.is_dir() && path.canonicalize()?.starts_with(workspace),
+        "not a regular workspace directory: {}",
+        path.display()
+    );
+    for entry in fs::read_dir(&path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let child = relative.join(entry.file_name());
+        if kind.is_dir() {
+            checked_tree(workspace, &child, extension, paths)?;
+        } else {
+            ensure!(
+                kind.is_file(),
+                "not a regular workspace file: {}",
+                entry.path().display()
+            );
+            if child.extension().is_some_and(|value| value == extension) {
+                paths.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn drain(stream: impl Read + Send + 'static) -> Receiver<io::Result<Vec<u8>>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut output = Vec::new();
+        let mut stream = stream;
+        let _ = sender.send(stream.read_to_end(&mut output).map(|_| output));
+    });
+    receiver
+}
+
+fn receive<T>(receiver: &Receiver<io::Result<T>>, deadline: Instant) -> Result<T> {
+    match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) => Ok(result?),
+        Err(RecvTimeoutError::Timeout) => {
+            Err(WorkerUnavailable("command pipes timed out".into()).into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn spawn(command: &mut Command) -> Result<Child> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command.spawn().map_err(|error| {
+        WorkerUnavailable(format!(
+            "starting {}: {error}",
+            command.get_program().to_string_lossy()
+        ))
+        .into()
+    })
+}
+
+fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+}
+
+pub(crate) fn capture(
+    command: &mut Command,
+    timeout: Duration,
+    input: Option<Vec<u8>>,
+) -> Result<Output> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let deadline = Instant::now() + timeout;
+    let mut child = spawn(command)?;
+    let stdout = drain(child.stdout.take().expect("piped stdout"));
+    let stderr = drain(child.stderr.take().expect("piped stderr"));
+    let writer = input.map(|bytes| {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let result = stdin.write_all(&bytes);
+            drop(stdin);
+            let _ = sender.send(result);
+        });
+        receiver
+    });
+    let result = (|| {
+        let status = wait_until(&mut child, deadline)?
+            .ok_or_else(|| WorkerUnavailable(format!("{program} timed out after {timeout:?}")))?;
+        if status.success()
+            && let Some(writer) = &writer
+        {
+            receive(writer, deadline)?;
+        }
+        Ok(Output {
+            status,
+            stdout: receive(&stdout, deadline)?,
+            stderr: receive(&stderr, deadline)?,
+        })
+    })();
+    if result.is_err() {
+        stop(&mut child);
+    }
+    result
+}
+
+#[derive(Clone, Copy)]
+enum Runtime {
+    Local,
+    Ssh,
+    Fake,
+}
+
+struct Harness {
+    child: Child,
+    input: ChildStdin,
+    lines: Receiver<io::Result<String>>,
+    stderr: Receiver<io::Result<Vec<u8>>>,
+}
+
+impl Harness {
+    fn start(mut command: Command) -> Result<Self> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn(&mut command)?;
+        let input = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = drain(child.stderr.take().expect("piped stderr"));
+        let (sender, lines) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) if sender.send(Ok(line)).is_ok() => {}
+                    Ok(_) => break,
+                    Err(error) => {
+                        let _ = sender.send(Err(error));
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            input,
+            lines,
+            stderr,
+        })
+    }
+
+    fn exchange(
+        &mut self,
+        line: &str,
+        result: ScalarType,
+        timeout: Duration,
+        runtime: Runtime,
+    ) -> Result<Outcome> {
+        let deadline = Instant::now() + timeout;
+        // There is only one short case in flight, so the stdin pipe cannot fill.
+        match self.input.write_all(format!("{line}\n").as_bytes()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                return self.stopped(deadline, runtime);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        match self
+            .lines
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(Ok(response)) => decode_response(&response, result),
+            Ok(Err(error)) => Err(error).context("reading harness response"),
+            Err(RecvTimeoutError::Timeout) => Ok(Outcome::Timeout),
+            Err(RecvTimeoutError::Disconnected) => self.stopped(deadline, runtime),
+        }
+    }
+
+    fn stopped(&mut self, deadline: Instant, runtime: Runtime) -> Result<Outcome> {
+        let Some(status) = wait_until(&mut self.child, deadline)? else {
+            return Ok(Outcome::Timeout);
+        };
+        let stderr = receive(&self.stderr, deadline)?;
+        let stderr = String::from_utf8_lossy(&stderr);
+        let code = status.code();
+        if matches!(runtime, Runtime::Ssh) {
+            if code == Some(255) {
+                return Err(
+                    WorkerUnavailable(format!("SSH connection lost: {}", stderr.trim())).into(),
+                );
+            }
+            if code == Some(124) {
+                return Ok(Outcome::Timeout);
+            }
+        }
+        ensure!(
+            !status.success() && !matches!(code, Some(126 | 127)),
+            "harness ended without a response ({status}): {}",
+            stderr.trim()
+        );
+        if matches!(runtime, Runtime::Fake) && code == Some(101) && arithmetic_panic(&stderr) {
+            return Ok(Outcome::Overflow);
+        }
+        #[cfg(unix)]
+        let signal = {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal()
+        };
+        #[cfg(not(unix))]
+        let signal = None;
+        Ok(
+            if signal == Some(5) || (matches!(runtime, Runtime::Ssh) && code == Some(133)) {
+                Outcome::Overflow
+            } else {
+                Outcome::Abort
+            },
+        )
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        stop(&mut self.child);
+    }
+}
+
+fn arithmetic_panic(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        let Some(operation) = line
+            .strip_prefix("attempt to ")
+            .and_then(|line| line.strip_suffix(" with overflow"))
+        else {
+            return false;
+        };
+        matches!(
+            operation,
+            "add"
+                | "subtract"
+                | "multiply"
+                | "negate"
+                | "divide"
+                | "calculate the remainder"
+                | "shift left"
+                | "shift right"
+        )
+    })
+}
+
+fn decode_response(response: &str, result: ScalarType) -> Result<Outcome> {
+    let line = response
+        .strip_suffix('\n')
+        .context("unterminated harness response")?;
+    if line == "skip" {
+        return Ok(Outcome::Skip);
+    }
+    let value = line
+        .strip_prefix("ok ")
+        .with_context(|| format!("invalid harness response {line:?}"))?;
+    if result == ScalarType::Bool {
+        return Ok(Outcome::Ok(Value::Bool(match value {
+            "0" => false,
+            "1" => true,
+            _ => bail!("expected decimal 0 or 1 from the Boolean harness, got {value:?}"),
+        })));
+    }
+    Ok(Outcome::Ok(result.parse_value(value)?))
+}
+
+fn replay(
+    command: impl Fn() -> Command,
+    lines: &[String],
+    result: ScalarType,
+    timeout: Duration,
+    runtime: Runtime,
+) -> Result<Vec<Outcome>> {
+    for line in lines {
+        let tokens: Vec<_> = line.split(' ').collect();
+        ensure!(
+            (1..=3).contains(&tokens.len())
+                && tokens.iter().all(|token| {
+                    !token.is_empty()
+                        && token.len() <= 20
+                        && token.bytes().all(|byte| byte.is_ascii_digit())
+                        && token.parse::<u64>().is_ok()
+                }),
+            "invalid decimal harness input {line:?}"
+        );
+    }
+    let mut outcomes = Vec::with_capacity(lines.len());
+    let mut harness = None;
+    for (index, line) in lines.iter().enumerate() {
+        if harness.is_none() {
+            harness = Some(Harness::start(command())?);
+        }
+        let outcome = harness
+            .as_mut()
+            .expect("harness started")
+            .exchange(line, result, timeout, runtime)
+            .with_context(|| format!("replaying case {}", index + 1))?;
+        outcomes.push(outcome);
+        if matches!(
+            outcome,
+            Outcome::Abort | Outcome::Overflow | Outcome::Timeout
+        ) {
+            harness = None;
+        }
+    }
+    Ok(outcomes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_boolean_protocol() {
+        assert_eq!(
+            case_line(&[Value::Bool(false), Value::UInt(42), Value::Bool(true)]),
+            "0 42 1"
+        );
+        assert_eq!(
+            decode_response("ok 1\n", ScalarType::Bool).unwrap(),
+            Outcome::Ok(Value::Bool(true))
+        );
+        assert_eq!(
+            decode_response("ok 0\n", ScalarType::Bool).unwrap(),
+            Outcome::Ok(Value::Bool(false))
+        );
+        for line in [
+            "ok true\n",
+            "ok 1",
+            " ok 1\n",
+            "ok  1\n",
+            "ok 2\n",
+            "skip \n",
+        ] {
+            assert!(decode_response(line, ScalarType::Bool).is_err(), "{line:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reuses_a_live_harness_and_restarts_after_signals_and_timeout() {
+        let script = r#"
+count=0
+while IFS= read -r input; do
+    case "$input" in
+        1) kill -ILL "$$";;
+        2) kill -TRAP "$$";;
+        3) sleep 5;;
+    esac
+    count=$((count + 1))
+    printf 'ok %s\n' "$count"
+done"#;
+        let launch = || {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        };
+        let cases = ["0", "0", "1", "0", "2", "0", "3", "0"].map(str::to_owned);
+        assert_eq!(
+            replay(
+                launch,
+                &cases,
+                ScalarType::U8,
+                Duration::from_millis(400),
+                Runtime::Local
+            )
+            .unwrap(),
+            [
+                Outcome::Ok(Value::UInt(1)),
+                Outcome::Ok(Value::UInt(2)),
+                Outcome::Abort,
+                Outcome::Ok(Value::UInt(1)),
+                Outcome::Overflow,
+                Outcome::Ok(Value::UInt(1)),
+                Outcome::Timeout,
+                Outcome::Ok(Value::UInt(1)),
+            ],
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_build_collects_open_goals() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"INFO: building\n  goal returns, line 2 : result is bounded\n    where a = args.a\nERROR: Build failed\n".to_vec(),
+        };
+        let report = BuildReport::new(&output, &BuildMode::Proved, "build", Some(Checked::Off));
+        assert_eq!(
+            report.open_goals,
+            "  goal returns, line 2 : result is bounded\n    where a = args.a\n"
+        );
+        assert!(!report.real_proved && !report.success);
+    }
+}

@@ -1,1 +1,538 @@
-//! Placeholder: filled in by a later work item.
+//! An SSH worker stages a hash-checked snapshot and runs Bazel and the harness remotely.
+
+use std::env;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+
+use super::{
+    BAZEL_UNAVAILABLE, BuildMode, BuildReport, PortOutcome, Runtime, Staged, TempDir, Toolchain,
+    WorkerUnavailable, capture, nonce, replay, snapshot,
+};
+use crate::manifest::{WorkerConfig, WorkerKind, sha256};
+use crate::model::ScalarType;
+
+/// Environment variable that replaces the SSH executable.
+pub const SSH_ENV: &str = "RATTLE_ANYTHING_SSH";
+
+/// An SSH backend using the configured OpenSSH-compatible executable.
+pub struct Ssh {
+    config: WorkerConfig,
+    connection: Connection,
+}
+
+impl Ssh {
+    /// Validates the worker and resolves the SSH executable.
+    pub fn new(config: &WorkerConfig) -> Result<Self> {
+        config.validate()?;
+        ensure!(config.kind == WorkerKind::Ssh, "expected an SSH worker");
+        Ok(Self {
+            config: config.clone(),
+            connection: Connection {
+                binary: env::var_os(SSH_ENV)
+                    .filter(|binary| !binary.is_empty())
+                    .unwrap_or_else(|| "ssh".into()),
+                host: config.host.clone().context("SSH worker needs host")?,
+                timeout: Duration::from_secs(config.timeout_s),
+            },
+        })
+    }
+
+    pub(crate) fn probe(&self, script: &str) -> Result<Output> {
+        self.connection.capture(&self.connection.argv(script), None)
+    }
+
+    fn plan(&self, workspace: &Path) -> Result<SshPlan> {
+        let rattle_root = self
+            .config
+            .rattle_root
+            .as_deref()
+            .context("SSH worker needs rattle_root")?;
+        let workdir = self
+            .config
+            .workdir
+            .clone()
+            .context("SSH worker needs workdir")?;
+        let temporary = TempDir::new_in(None)?;
+        let source = temporary.path.join("source");
+        let paths = snapshot(workspace, &source, rattle_root)?;
+        let mut tar = Command::new("tar");
+        tar.env("COPYFILE_DISABLE", "1")
+            .arg("-cf")
+            .arg("-")
+            .arg("-C")
+            .arg(&source)
+            .arg("--")
+            .args(paths);
+        let output = capture(&mut tar, self.connection.timeout, None)?;
+        ensure!(
+            output.status.success(),
+            "tar failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+
+        let digest = sha256(&output.stdout);
+        let project = if workspace.file_name().is_some_and(|name| name == "rattle") {
+            workspace.parent().and_then(Path::file_name)
+        } else {
+            workspace.file_name()
+        };
+        let slug: String = project
+            .unwrap_or_default()
+            .to_string_lossy()
+            .chars()
+            .take(48)
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                    ch
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = if slug.is_empty() { "project" } else { &slug };
+        let name = format!("{slug}-{digest}-{}", nonce());
+        let remote_dir = workdir.join(&name);
+        Ok(SshPlan {
+            remote_dir,
+            workdir,
+            name,
+            checked: self.config.checked,
+            connection: self.connection.clone(),
+            archive: output.stdout,
+            digest,
+        })
+    }
+}
+
+impl Toolchain for Ssh {
+    fn stage(&self, workspace: &Path) -> Result<Box<dyn Staged>> {
+        let mut plan = self.plan(workspace)?;
+        let argv = plan.stage_argv();
+        let archive = std::mem::take(&mut plan.archive);
+        let output = plan.connection.capture(&argv, Some(archive))?;
+        if !output.status.success() {
+            return Err(WorkerUnavailable(format!(
+                "SSH staging {} failed ({}): {}",
+                plan.remote_dir.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim(),
+            ))
+            .into());
+        }
+        Ok(Box::new(SshStage { plan, mode: None }))
+    }
+}
+
+/// Prepares the allowlisted archive and exact SSH commands without contacting the worker.
+pub fn plan(config: &WorkerConfig, workspace: &Path) -> Result<SshPlan> {
+    Ssh::new(config)?.plan(workspace)
+}
+
+/// Shell-free client argv and the archive payload for one unique remote staging directory.
+pub struct SshPlan {
+    /// The requested per-stage directory beneath the worker's workdir.
+    pub remote_dir: PathBuf,
+    workdir: PathBuf,
+    name: String,
+    checked: crate::manifest::Checked,
+    connection: Connection,
+    archive: Vec<u8>,
+    digest: String,
+}
+
+const RESOLVE_WORKDIR: &str = r#"set -eu
+base=$(realpath -- "$workdir")
+test -d "$base"
+dir="${base%/}/$name"
+"#;
+
+const STAGE_ARCHIVE: &str = r#"umask 077
+mkdir -- "$dir"
+trap 'chmod -R u+w "$dir"; rm -rf -- "$dir"' EXIT
+test "$(realpath -- "$dir")" = "$dir"
+mkdir -- "$dir/source" "$dir/build"
+archive="$dir/archive.tar"
+cat > "$archive"
+printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status -
+tar --extract --file "$archive" --directory "$dir/source" --no-same-owner --no-same-permissions
+rm -- "$archive"
+chmod -R a-w "$dir/source"
+trap - EXIT"#;
+
+const CHECK_STAGED: &str = r#"test "$(realpath -- "$dir")" = "$dir"
+test -d "$dir/source" && test "$(realpath -- "$dir/source")" = "$dir/source" || exit 125
+test -d "$dir/build" && test "$(realpath -- "$dir/build")" = "$dir/build" || exit 125
+"#;
+
+// The remote deadline also kills a hung harness if disconnecting the client leaves
+// its SSH session alive. The proxy forwards the harness lines without adding a protocol.
+const RUN_HARNESS: &str = r#"test -x "$binary" || exit 127
+coproc PORT { exec "$binary"; }
+pid=$PORT_PID
+trap 'kill -KILL "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :' EXIT
+exec {send}>&"${PORT[1]}" {receive}<&"${PORT[0]}"
+while IFS= read -r case_line; do
+    if ! printf '%s\n' "$case_line" >&"$send"; then
+        wait "$pid"
+        exit 0
+    fi
+    if IFS= read -r -t "$limit" answer <&"$receive"; then
+        printf '%s\n' "$answer"
+    else
+        status=$?
+        if test "$status" -gt 128; then exit 124; fi
+        wait "$pid"
+        exit 0
+    fi
+done"#;
+
+impl SshPlan {
+    /// Returns argv including the SSH binary. The archive is supplied on stdin.
+    pub fn stage_argv(&self) -> Vec<OsString> {
+        self.argv(
+            &format!("digest={}\n{STAGE_ARCHIVE}", shell_quote(&self.digest)),
+            false,
+        )
+    }
+
+    /// Returns argv including the SSH binary and the exact Bazel command.
+    pub fn build_argv(&self, mode: &BuildMode) -> Result<Vec<OsString>> {
+        let (verb, args) = mode.bazel_args(self.checked)?;
+        let args = args
+            .iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        Ok(self.argv(&format!(
+            "cd -- \"$dir/source\"\ncommand -v bazel >/dev/null 2>&1 || {{ echo 'bazel is missing' >&2; exit {BAZEL_UNAVAILABLE}; }}\nexec bazel --batch --output_base=\"$dir/build/bazel-output\" {verb} --symlink_prefix=\"$dir/build/bazel-\" {args}"
+        ), true))
+    }
+
+    /// Returns argv for the requested build's harness, or none for a trial.
+    pub fn replay_argv(&self, mode: &BuildMode) -> Option<Vec<OsString>> {
+        let binary = mode.binary(Path::new("build"))?;
+        Some(self.argv(
+            &format!(
+                "binary=\"$dir/{}\"\nlimit={}\n{RUN_HARNESS}",
+                binary.display(),
+                self.connection.timeout.as_secs()
+            ),
+            true,
+        ))
+    }
+
+    fn argv(&self, body: &str, check_staged: bool) -> Vec<OsString> {
+        let workdir = shell_quote(&self.workdir.to_string_lossy());
+        let name = shell_quote(&self.name);
+        let check = if check_staged { CHECK_STAGED } else { "" };
+        self.connection.argv(&format!(
+            "workdir={workdir}\nname={name}\n{RESOLVE_WORKDIR}{check}{body}"
+        ))
+    }
+}
+
+pub(crate) fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[derive(Clone)]
+struct Connection {
+    binary: OsString,
+    host: String,
+    timeout: Duration,
+}
+
+impl Connection {
+    fn argv(&self, script: &str) -> Vec<OsString> {
+        vec![
+            self.binary.clone(),
+            "-T".into(),
+            "-o".into(),
+            "BatchMode=yes".into(),
+            "-o".into(),
+            format!("ConnectTimeout={}", self.timeout.as_secs()).into(),
+            "--".into(),
+            self.host.clone().into(),
+            format!("bash -c {}", shell_quote(script)).into(),
+        ]
+    }
+
+    fn capture(&self, argv: &[OsString], payload: Option<Vec<u8>>) -> Result<Output> {
+        let output = capture(&mut command(argv), self.timeout, payload)
+            .with_context(|| format!("SSH worker {}", self.host))?;
+        if output.status.code() == Some(255) {
+            return Err(WorkerUnavailable(format!(
+                "SSH worker {} is unreachable: {}",
+                self.host,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+            .into());
+        }
+        Ok(output)
+    }
+}
+
+fn command(argv: &[OsString]) -> Command {
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]);
+    command
+}
+
+struct SshStage {
+    plan: SshPlan,
+    mode: Option<BuildMode>,
+}
+
+impl Staged for SshStage {
+    fn build(&mut self, mode: BuildMode) -> Result<BuildReport> {
+        self.mode = None;
+        let argv = self.plan.build_argv(&mode)?;
+        let output = self.plan.connection.capture(&argv, None)?;
+        if output.status.code() == Some(BAZEL_UNAVAILABLE) {
+            return Err(WorkerUnavailable(format!(
+                "SSH build could not start: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+            .into());
+        }
+        let report = BuildReport::new(&output, &mode, &self.plan.name, Some(self.plan.checked));
+        if report.success {
+            self.mode = Some(mode);
+        }
+        Ok(report)
+    }
+
+    fn run_cases(&self, lines: &[String], result: ScalarType) -> Result<Vec<PortOutcome>> {
+        let argv = self
+            .mode
+            .as_ref()
+            .and_then(|mode| self.plan.replay_argv(mode))
+            .context("build a runnable harness first")?;
+        let timeout = self.plan.connection.timeout + Duration::from_secs(1);
+        replay(|| command(&argv), lines, result, timeout, Runtime::Ssh)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::manifest::Checked;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn worker(dir: &Path) -> WorkerConfig {
+        let mut config = WorkerConfig::new(WorkerKind::Ssh);
+        config.host = Some("user@example.test".into());
+        config.workdir = Some(dir.canonicalize().unwrap());
+        config.rattle_root = Some("/opt/rattle".into());
+        config
+    }
+
+    fn workspace(project: &Path) -> PathBuf {
+        let workspace = project.join("rattle");
+        for (path, contents) in [
+            ("MODULE.bazel", "@RATTLE_ROOT@"),
+            (".bazelrc", "@RATTLE_ROOT@/user.bazelrc"),
+            (".bazelversion", "9.3.1"),
+            ("port/BUILD.bazel", ""),
+            ("guard/BUILD.bazel", ""),
+            ("harness/BUILD.bazel", ""),
+            ("port/src/lib.rt", ""),
+            ("guard/src/lib.rt", ""),
+            ("harness/src/main.rs", ""),
+            ("port/specs/nested/Fact.antt", "nested spec"),
+            ("guard/proofs/Lib.antt", "guard proof"),
+            ("port/src/secret.py", "must stay local"),
+            ("cases.jsonl", "must stay local"),
+        ] {
+            let file = workspace.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, contents).unwrap();
+        }
+        workspace
+    }
+
+    fn mock_ssh(dir: &Path) -> PathBuf {
+        let path = dir.join("mock ssh");
+        fs::write(
+            &path,
+            "#!/bin/sh\nwhile test \"$#\" -gt 1; do shift; done\nexec sh -c \"$1\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn planned_script(argv: &[OsString]) -> String {
+        let command = argv.last().unwrap().to_str().unwrap();
+        let quoted_script = command.strip_prefix("bash -c ").unwrap();
+        let output = Command::new("sh")
+            .args(["-c", &format!("printf '%s' {quoted_script}")])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn plans_exact_commands_with_unique_digested_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = workspace(temp.path());
+        let mut config = worker(temp.path());
+        let first = plan(&config, &workspace).unwrap();
+        let second = plan(&config, &workspace).unwrap();
+        assert_ne!(first.remote_dir, second.remote_dir);
+        assert!(
+            first
+                .remote_dir
+                .starts_with(config.workdir.as_ref().unwrap())
+        );
+        assert!(
+            first
+                .remote_dir
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&first.digest)
+        );
+        assert_eq!(first.digest, sha256(&first.archive));
+        let argv = first.build_argv(&BuildMode::Proved).unwrap();
+        assert_eq!(argv[0], first.connection.binary);
+        assert_eq!(
+            argv[1..8],
+            [
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=300",
+                "--",
+                "user@example.test"
+            ]
+            .map(OsString::from)
+        );
+        let bazel = planned_script(&argv);
+        assert!(
+            bazel.contains("'--define' 'checked=off' '//harness:harness'"),
+            "{bazel}"
+        );
+        assert!(
+            planned_script(&first.build_argv(&BuildMode::Unproved).unwrap())
+                .contains("//harness:harness.fast")
+        );
+        let trial = BuildMode::Trial { only: "max".into() };
+        assert!(
+            planned_script(&first.build_argv(&trial).unwrap())
+                .contains("'//port:port.dev' '--' '--only' 'max'")
+        );
+        assert!(first.replay_argv(&trial).is_none());
+        assert!(
+            first
+                .build_argv(&BuildMode::Trial {
+                    only: "bad;value".into()
+                })
+                .is_err()
+        );
+
+        config.checked = Checked::Take;
+        let take = plan(&config, &workspace).unwrap();
+        let argv = take.build_argv(&BuildMode::Proved).unwrap();
+        assert!(planned_script(&argv).contains("'--define' 'checked=take'"));
+    }
+
+    #[test]
+    fn rejects_unsafe_paths_and_nonregular_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = workspace(temp.path());
+        let mut config = worker(temp.path());
+        for path in ["relative", "/tmp/../worker"] {
+            config.workdir = Some(path.into());
+            assert!(plan(&config, &workspace).is_err());
+        }
+        config = worker(temp.path());
+        assert!(plan(&config, &workspace.join("../rattle")).is_err());
+        let source = workspace.join("port/src/lib.rt");
+        fs::remove_file(&source).unwrap();
+        symlink(workspace.join("cases.jsonl"), &source).unwrap();
+        assert!(plan(&config, &workspace).is_err());
+
+        fs::remove_file(&source).unwrap();
+        fs::create_dir(&source).unwrap();
+        assert!(plan(&config, &workspace).is_err());
+    }
+
+    #[test]
+    fn stages_readonly_allowlisted_sources_and_checks_digest_and_containment() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = workspace(temp.path());
+        let mut ssh = Ssh::new(&worker(temp.path())).unwrap();
+        ssh.connection.binary = mock_ssh(temp.path()).into();
+        let good = ssh.plan(&workspace).unwrap();
+        let output = good
+            .connection
+            .capture(&good.stage_argv(), Some(good.archive.clone()))
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let source = good.remote_dir.join("source");
+        assert_eq!(
+            fs::read_to_string(source.join("MODULE.bazel")).unwrap(),
+            "/opt/rattle"
+        );
+        assert_eq!(
+            fs::read_to_string(source.join(".bazelrc")).unwrap(),
+            "/opt/rattle/user.bazelrc"
+        );
+        assert_eq!(
+            fs::read_to_string(source.join("port/specs/nested/Fact.antt")).unwrap(),
+            "nested spec"
+        );
+        assert!(source.join("guard/proofs/Lib.antt").is_file());
+        assert!(!source.join("port/src/secret.py").exists());
+        assert!(!source.join("cases.jsonl").exists());
+        assert_eq!(
+            fs::metadata(source.join("port/src/lib.rt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o222,
+            0
+        );
+        assert_eq!(
+            fs::metadata(&source).unwrap().permissions().mode() & 0o222,
+            0
+        );
+        let output = Command::new("chmod")
+            .args(["-R", "u+w"])
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+
+        let corrupted = ssh.plan(&workspace).unwrap();
+        let output = corrupted
+            .connection
+            .capture(&corrupted.stage_argv(), Some(b"changed payload".to_vec()))
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!corrupted.remote_dir.exists());
+
+        let escaped = ssh.plan(&workspace).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        symlink(outside.path(), &escaped.remote_dir).unwrap();
+        let output = escaped
+            .connection
+            .capture(&escaped.stage_argv(), Some(escaped.archive.clone()))
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            fs::symlink_metadata(&escaped.remote_dir)
+                .unwrap()
+                .is_symlink()
+        );
+        assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+}
