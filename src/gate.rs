@@ -638,6 +638,9 @@ impl Inventory {
                 self.walk(&entry.path(), &format!("{relative}/"))?;
             } else if !kind.is_file() {
                 self.problems.push(format!("{shown}: not a regular file"));
+            } else if name == FINDER_METADATA {
+                // Finder writes this on macOS; staging never copies it.
+                continue;
             } else if name.ends_with(".verdict.axioms") {
                 self.problems
                     .push(format!("{shown}: axioms files are not allowed"));
@@ -657,6 +660,9 @@ impl Inventory {
         Ok(())
     }
 }
+
+/// Folder metadata Finder writes on macOS; not part of the workspace.
+const FINDER_METADATA: &str = ".DS_Store";
 
 /// The user's port globs: `port/src/**/*.rt`, `port/specs/**/*.antt`, `port/proofs/**/*.antt`.
 fn is_user_glob(path: &str) -> bool {
@@ -1014,6 +1020,8 @@ mod tests {
         project
             .write("rattle/guard/src/extra.rt", "pub fn e() {}\n")
             .unwrap();
+        project.write("rattle/.DS_Store", "\0\0\0\x01Bud1").unwrap();
+        project.write("rattle/port/src/.DS_Store", "Bud1").unwrap();
         fs::remove_file(project.path().join("rattle/.bazelversion")).unwrap();
         let manifest = Manifest::load(project.path()).unwrap();
         let inventory = Inventory::read(&project.path().join(WORKSPACE_DIR));
@@ -1027,5 +1035,6 @@ mod tests {
             assert!(check.detail.contains(problem), "{}", check.detail);
         }
         assert!(!check.detail.contains("Max.antt"), "{}", check.detail);
+        assert!(!check.detail.contains(".DS_Store"), "{}", check.detail);
     }
 }
