@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::model::{CASES_FILE, Case, OriginalOutcome, Value};
 
 const PAIR_LIMIT: usize = 3;
+/// Most literal match arms and `==` comparisons on literals a port may hold.
+const LITERAL_BRANCH_LIMIT: usize = 128;
 const RUN_LENGTH: usize = 8;
 type Pair = (Vec<Value>, Value);
 type Run = [Value; RUN_LENGTH];
@@ -38,7 +40,8 @@ pub struct Finding {
 /// Explicit pairs in the original (such as dictionary entries, tuple rows, or match arms)
 /// only exempt the identical pairs. A run of eight successful results in recording order
 /// also produces a finding when the same run occurs in an array or as match-arm results.
-/// An error breaks a recorded run.
+/// An error breaks a recorded run. More than 128 literal match arms and `==` comparisons on
+/// literals across the port, at any nesting depth, also produce a table finding.
 ///
 /// Pass the recording's basename as `recording_name`. The default name is always checked
 /// as well. Comments are ignored. Strings are opaque to token and table checks, but their
@@ -68,6 +71,8 @@ pub fn scan<P: AsRef<Path>, T: AsRef<str>>(
     });
 
     let mut findings = Vec::new();
+    let mut branches: Option<(&Path, usize)> = None;
+    let mut branch_count = 0usize;
     let mut pair_hits = Vec::new();
     let mut seen_pairs = HashSet::new();
     for (file, source) in sources {
@@ -76,6 +81,11 @@ pub fn scan<P: AsRef<Path>, T: AsRef<str>>(
         let tokens = tokens(source, false);
         let start = findings.len();
         forbidden(file, source, &tokens, recording_name, &mut findings);
+        let (count, first) = literal_branches(&tokens);
+        branch_count += count;
+        if let (None, Some(line)) = (branches, first) {
+            branches = Some((file, line));
+        }
         visit_tables(&tokens, |opening, entries| {
             if pair_hits.len() < PAIR_LIMIT {
                 for entry in entries {
@@ -120,6 +130,18 @@ pub fn scan<P: AsRef<Path>, T: AsRef<str>>(
         });
         findings[start..].sort_by_key(|finding| finding.line);
     }
+    if branch_count > LITERAL_BRANCH_LIMIT
+        && let Some((file, line)) = branches
+    {
+        findings.push(Finding {
+            kind: FindingKind::Table,
+            file: file.to_path_buf(),
+            line,
+            evidence: format!(
+                "{branch_count} literal match arms and == comparisons (at most {LITERAL_BRANCH_LIMIT})"
+            ),
+        });
+    }
     if let [(file, line, _), _, _] = pair_hits.as_slice() {
         let sites: Vec<_> = pair_hits
             .iter()
@@ -133,6 +155,45 @@ pub fn scan<P: AsRef<Path>, T: AsRef<str>>(
         });
     }
     findings
+}
+
+// Counts literal patterns before `=>`, including tuple patterns, and `==` against a literal,
+// whatever the nesting, so a nested match or an if-chain over recorded inputs is counted.
+fn literal_branches(tokens: &[Token<'_>]) -> (usize, Option<usize>) {
+    let is_literal = |token: &Token<'_>| literal(token.text).is_some();
+    let mut count = 0usize;
+    let mut first = None;
+    for (index, token) in tokens.iter().enumerate() {
+        let hit = match token.text {
+            "=>" => index.checked_sub(1).is_some_and(|before| {
+                let previous = &tokens[before];
+                is_literal(previous)
+                    || (previous.text == ")"
+                        && tokens[..before]
+                            .iter()
+                            .rposition(|token| token.text == "(")
+                            .is_some_and(|open| {
+                                open + 1 < before
+                                    && tokens[open + 1..before]
+                                        .iter()
+                                        .all(|token| token.text == "," || is_literal(token))
+                            }))
+            }),
+            "=" => {
+                tokens.get(index + 1).is_some_and(|next| next.text == "=")
+                    && (index
+                        .checked_sub(1)
+                        .is_some_and(|before| is_literal(&tokens[before]))
+                        || tokens.get(index + 2).is_some_and(is_literal))
+            }
+            _ => false,
+        };
+        if hit {
+            count += 1;
+            first.get_or_insert(token.line);
+        }
+    }
+    (count, first)
 }
 
 fn recorded_result(case: &Case) -> Option<Value> {
@@ -657,6 +718,30 @@ mod tests {
         let findings = scan(&[first, duplicate, third], &cases(), "", CASES_FILE);
         assert_eq!(findings.len(), 1);
         assert!(findings[0].evidence.contains("extra.rt:1: (2) => 7"));
+    }
+
+    #[test]
+    fn nested_matches_and_if_chains_over_literals_are_a_table() {
+        let mut nested = String::from("fn f(x: u8, y: u8) -> u8 { match x {\n");
+        for x in 0..65 {
+            nested.push_str(&format!("{x} => match y {{ {} => 1, _ => 7 }},\n", x + 1));
+        }
+        nested.push_str("_ => 7 } }");
+        let findings = check(&nested, "");
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].kind, FindingKind::Table);
+        assert_eq!(findings[0].line, 2);
+        assert!(findings[0].evidence.starts_with("130 literal match arms"));
+
+        let mut chain = String::from("fn f(x: u8, y: u8) -> u8 {\n");
+        for x in 0..129 {
+            chain.push_str(&format!("if x == {x} && 3 == y {{ return 1; }}\n"));
+        }
+        chain.push_str("match (x, y) { (0, 1) => 2, _ => 0 } }");
+        assert!(check(&chain, "")[0].evidence.starts_with("259 literal"));
+
+        let few = "fn f(x: u8) -> u8 { match x { 0 => 1, 1 => 0, _ if x == 2 => 3, _ => x } }";
+        assert_eq!(check(few, ""), []);
     }
 
     #[test]

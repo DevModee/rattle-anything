@@ -144,6 +144,7 @@ pub struct GateArgs {
     /// Held-out inputs to check, 1 to 2^20 (default: every unrecorded input up to 2^20, else 10,000).
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=1 << 20))]
     pub held_out: Option<u64>,
+    /// Seed for the held-out sample (default: drawn at random and printed).
     #[arg(long, value_name = "N")]
     pub held_out_seed: Option<u64>,
 }

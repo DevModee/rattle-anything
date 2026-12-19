@@ -12,6 +12,14 @@ pub const EXHAUSTIVE_LIMIT: u128 = 1 << 20;
 /// Default seed used when `--seed` is omitted.
 pub const DEFAULT_SEED: u64 = 0;
 
+/// A seed drawn from the operating system's randomness, for samples that must not be predictable.
+pub fn random_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+}
+
 /// Default number of held-out inputs sampled when the domain exceeds [`EXHAUSTIVE_LIMIT`].
 pub const DEFAULT_HELD_OUT: usize = 10_000;
 

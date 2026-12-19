@@ -336,13 +336,14 @@ fn check_held_out(
     let limit = args
         .held_out
         .map(|count| usize::try_from(count).unwrap_or(usize::MAX));
-    let seed = args.held_out_seed.unwrap_or(domain::DEFAULT_SEED);
+    // A fixed default seed would let a port learn the held-out sample; the seed is printed.
+    let seed = args.held_out_seed.unwrap_or_else(domain::random_seed);
     let unseen = domain::held_out(sig, cases, limit, seed);
     let scope = match domain::domain_size(sig) {
         Some(size) if size == (cases.len() + unseen.len()) as u128 => {
             "every input in the domain".to_owned()
         }
-        _ => format!("seed {seed}, boundaries and ±1"),
+        _ => format!("seed {seed}, boundaries and ±1; repeat with --held-out-seed {seed}"),
     };
     // Recorded inputs are evaluated again so a matching port is checked on the whole sample.
     let inputs: Vec<_> = cases
