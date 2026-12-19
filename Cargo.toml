@@ -7,16 +7,16 @@ description = "Port code to Rattle, compare it against the original, then prove 
 repository = "https://github.com/fatihuzuntas/rattle-anything"
 readme = "README.md"
 include = [
-    "src",
-    "templates",
-    "examples",
-    "skills",
-    "LICENSE",
-    "LICENSES",
-    "THIRD_PARTY_NOTICES.md",
-    "README.md",
-    "Cargo.toml",
-    "Cargo.lock",
+    "/src",
+    "/templates",
+    "/examples",
+    "/skills",
+    "/LICENSE",
+    "/LICENSES",
+    "/THIRD_PARTY_NOTICES.md",
+    "/README.md",
+    "/Cargo.toml",
+    "/Cargo.lock",
 ]
 
 [lib]
