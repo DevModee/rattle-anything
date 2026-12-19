@@ -200,6 +200,8 @@ impl BuildReport {
 const HARNESS_MISSING: i32 = 123;
 /// Exit code of the SSH build script when the compiler differs from the one the checks found.
 const COMPILER_CHANGED: i32 = 122;
+/// Exit code of the SSH build script when the worker stopped a build at `build_timeout_s`.
+const BUILD_DEADLINE: i32 = 124;
 /// Bazel startup options of every build. Only the workspace's own `.bazelrc` is read, and it
 /// imports the checked `user.bazelrc`; `~/.bazelrc`, `/etc/bazel.bazelrc` and `BAZELRC` (which
 /// the backends unset) could otherwise select another compiler or Rattle.
@@ -259,7 +261,7 @@ fn check_compiler(
 // A worker script's own failure, told by its exit code and the line it printed to explain it.
 fn worker_script_failure(status: ExitStatus, log: &str) -> Option<WorkerUnavailable> {
     let code = status.code()?;
-    if code != HARNESS_MISSING && code != COMPILER_CHANGED {
+    if ![HARNESS_MISSING, COMPILER_CHANGED, BUILD_DEADLINE].contains(&code) {
         return None;
     }
     let note = log

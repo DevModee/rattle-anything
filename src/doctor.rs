@@ -26,8 +26,9 @@ const SUGGESTED_CORES: u64 = 12;
 /// and a missing one would end a port with SIGILL, which replay reads as a panic.
 const CPU_FLAGS: &str = "avx avx2 bmi1 bmi2 f16c fma abm movbe xsave";
 
-/// Tools Rattle's build and trials call besides Bazel.
-const WORKER_TOOLS: &str = "git gcc flock nproc sha256sum tar realpath";
+/// Tools Rattle's build and trials call besides Bazel, and `timeout`, which stops a build at
+/// `build_timeout_s`.
+const WORKER_TOOLS: &str = "git gcc flock nproc sha256sum tar realpath timeout";
 
 const WORKER_CHECKS: &str = r#"digest() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -d ' ' -f 1

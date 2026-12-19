@@ -10,13 +10,16 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    BAZEL_STARTUP, BAZEL_UNAVAILABLE, BuildMode, BuildReport, COMPILER_CHANGED, DEV_STATE,
-    DISK_CACHE, HARNESS_MISSING, PortOutcome, Runtime, Staged, TempDir, Toolchain, WORKER_NOTE,
-    WorkerUnavailable, capture, case_timeout, nonce, project_slug, replay, snapshot,
+    BAZEL_STARTUP, BAZEL_UNAVAILABLE, BUILD_DEADLINE, BuildMode, BuildReport, COMPILER_CHANGED,
+    DEV_STATE, DISK_CACHE, HARNESS_MISSING, PortOutcome, Runtime, Staged, TempDir, Toolchain,
+    WORKER_NOTE, WorkerUnavailable, capture, case_timeout, nonce, project_slug, replay, snapshot,
     worker_failure, worker_script_failure,
 };
 use crate::manifest::{WorkerConfig, WorkerKind, sha256};
 use crate::model::ScalarType;
+
+/// Time past `build_timeout_s` the client waits for the worker to stop a build itself.
+const BUILD_GRACE: Duration = Duration::from_secs(60);
 
 /// Environment variable that replaces the SSH executable.
 pub const SSH_ENV: &str = "RATTLE_ANYTHING_SSH";
@@ -90,6 +93,7 @@ impl Ssh {
             remote_dir,
             workdir,
             rattle_root: rattle_root.to_owned(),
+            build_timeout: Duration::from_secs(self.config.build_timeout_s),
             name,
             slug,
             checked: self.config.checked,
@@ -134,6 +138,7 @@ pub struct SshPlan {
     pub remote_dir: PathBuf,
     workdir: PathBuf,
     rattle_root: PathBuf,
+    build_timeout: Duration,
     name: String,
     slug: String,
     checked: crate::manifest::Checked,
@@ -170,8 +175,30 @@ const CHECK_COMPILER: &str = r#"for file in "$rattle_root/build/rattle" "$dir"/b
     test "$found" = "$compiler" || { echo "@NOTE@ $file has sha256 ${found:-unreadable}, not the $compiler the checks found before the build" >&2; exit @CODE@; }
 done"#;
 
-// Removes the read-only stage directory unless it was replaced by a link elsewhere.
+// The worker enforces `build_timeout_s` itself, so a build outlives neither its deadline nor a
+// lost connection: `timeout` stops Bazel's whole process group, which `bazel.pid` names while
+// the build runs, and a stage removed before the build ended stops that group first.
+const RUN_BUILD: &str = r#"command -v timeout >/dev/null 2>&1 || { echo 'timeout is missing' >&2; exit @UNAVAILABLE@; }
+started=$(date +%s)
+timeout -k 30 "$limit" "$@" &
+printf '%s\n' "$!" > "$dir/build/bazel.pid"
+status=0
+wait "$!" || status=$?
+rm -f -- "$dir/build/bazel.pid"
+if { test "$status" -eq 124 || test "$status" -eq 137; } && test "$(($(date +%s) - started))" -ge "$limit"; then
+    echo "@NOTE@ the build ran past build_timeout_s ($limit s), so the worker stopped it" >&2
+    exit @DEADLINE@
+fi
+test "$status" -eq 0 || exit "$status""#;
+
+// Removes the read-only stage directory unless it was replaced by a link elsewhere, after
+// stopping a build still running in it.
 const REMOVE_STAGE: &str = r#"test "$(realpath -- "$dir")" = "$dir" || exit 0
+pid=$(cat -- "$dir/build/bazel.pid" 2>/dev/null) || pid=
+case $pid in
+    '' | *[!0-9]*) ;;
+    *) kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || : ;;
+esac
 chmod -R u+w "$dir"
 rm -rf -- "$dir""#;
 
@@ -247,8 +274,13 @@ impl SshPlan {
             _ => String::new(),
         };
         Ok(self.argv(&format!(
-            "{state}cd -- \"$dir/source\"\ncommand -v bazel >/dev/null 2>&1 || {{ echo 'bazel is missing' >&2; exit {BAZEL_UNAVAILABLE}; }}\nunset BAZELRC\nbazel --batch {startup} --output_base=\"$dir/build/bazel-output\" {verb} --disk_cache=\"${{base%/}}/{DISK_CACHE}\" --symlink_prefix=\"$dir/build/bazel-\" {args} || exit \"$?\"{binary}{compiler}",
-            startup = BAZEL_STARTUP.join(" ")
+            "{state}cd -- \"$dir/source\"\ncommand -v bazel >/dev/null 2>&1 || {{ echo 'bazel is missing' >&2; exit {BAZEL_UNAVAILABLE}; }}\nunset BAZELRC\nlimit={limit}\nset -- bazel --batch {startup} --output_base=\"$dir/build/bazel-output\" {verb} --disk_cache=\"${{base%/}}/{DISK_CACHE}\" --symlink_prefix=\"$dir/build/bazel-\" {args}\n{run}{binary}{compiler}",
+            limit = self.build_timeout.as_secs(),
+            startup = BAZEL_STARTUP.join(" "),
+            run = RUN_BUILD
+                .replace("@UNAVAILABLE@", &BAZEL_UNAVAILABLE.to_string())
+                .replace("@NOTE@", WORKER_NOTE)
+                .replace("@DEADLINE@", &BUILD_DEADLINE.to_string())
         ), true))
     }
 
@@ -300,6 +332,11 @@ impl Connection {
             "BatchMode=yes".into(),
             "-o".into(),
             format!("ConnectTimeout={}", self.timeout.as_secs()).into(),
+            // A connection that stops answering for three minutes is dropped.
+            "-o".into(),
+            "ServerAliveInterval=30".into(),
+            "-o".into(),
+            "ServerAliveCountMax=6".into(),
             "--".into(),
             self.host.clone().into(),
             format!("bash -c {}", shell_quote(script)).into(),
@@ -352,10 +389,12 @@ impl Staged for SshStage {
         let argv = self
             .plan
             .build_argv(&mode, facts.as_ref().map(|facts| facts.compiler.as_str()))?;
+        // The worker stops the build at `build_timeout_s`; this deadline also covers connecting
+        // and the grace `timeout` gives Bazel before killing it.
         let output = self.plan.connection.capture_within(
             &argv,
             None,
-            Duration::from_secs(self.config.build_timeout_s),
+            self.plan.build_timeout + BUILD_GRACE,
         )?;
         if output.status.code() == Some(BAZEL_UNAVAILABLE) {
             return Err(WorkerUnavailable(format!(
@@ -569,6 +608,82 @@ else cp '{root}/build/rattle' "$base/execroot/_main/bazel-out/k8-opt-exec/bin/ex
         }
     }
 
+    #[test]
+    fn the_worker_stops_a_build_at_its_deadline() {
+        if Command::new("timeout")
+            .arg("1")
+            .arg("true")
+            .status()
+            .is_err()
+        {
+            eprintln!("skipped: no timeout");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = workspace(temp.path());
+        let mut config = worker(temp.path());
+        config.build_timeout_s = 2;
+        let child = temp.path().join("child");
+        let bazel = format!("sleep 60 &\necho \"$!\" > '{}'\nwait", child.display());
+        let mut ssh = Ssh::new(&config).unwrap();
+        ssh.connection.binary = mock_ssh_with_bazel(temp.path(), &bazel).into();
+        let mut staged = ssh.stage(&workspace).unwrap();
+        let begin = std::time::Instant::now();
+        let error = staged.build(BuildMode::Unproved).unwrap_err();
+        assert!(
+            begin.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            begin.elapsed()
+        );
+        assert!(error.is::<WorkerUnavailable>(), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("ran past build_timeout_s (2 s)"),
+            "{error:#}"
+        );
+        // Bazel's children went with it.
+        let pid = fs::read_to_string(&child).unwrap();
+        let alive = Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!alive.success(), "process {} survived", pid.trim());
+    }
+
+    #[test]
+    fn removing_a_stage_stops_a_build_still_running_in_it() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = workspace(temp.path());
+        let mut ssh = Ssh::new(&worker(temp.path())).unwrap();
+        ssh.connection.binary = mock_ssh(temp.path()).into();
+        let plan = ssh.plan(&workspace).unwrap();
+        let staged = plan
+            .connection
+            .capture(&plan.stage_argv(), Some(plan.archive.clone()))
+            .unwrap();
+        assert!(staged.status.success(), "{staged:?}");
+        // A build the client lost track of, as after a dropped connection.
+        let mut build = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        fs::write(
+            plan.remote_dir.join("build/bazel.pid"),
+            format!("{}\n", build.id()),
+        )
+        .unwrap();
+        let remote_dir = plan.remote_dir.clone();
+        drop(SshStage {
+            plan,
+            config: worker(temp.path()),
+            mode: None,
+        });
+        assert_eq!(build.wait().unwrap().signal(), Some(9));
+        assert!(!remote_dir.exists());
+    }
+
     fn planned_script(argv: &[OsString]) -> String {
         let command = argv.last().unwrap().to_str().unwrap();
         let quoted_script = command.strip_prefix("bash -c ").unwrap();
@@ -605,13 +720,17 @@ else cp '{root}/build/rattle' "$base/execroot/_main/bazel-out/k8-opt-exec/bin/ex
         let argv = first.build_argv(&BuildMode::Proved, None).unwrap();
         assert_eq!(argv[0], first.connection.binary);
         assert_eq!(
-            argv[1..8],
+            argv[1..12],
             [
                 "-T",
                 "-o",
                 "BatchMode=yes",
                 "-o",
                 "ConnectTimeout=300",
+                "-o",
+                "ServerAliveInterval=30",
+                "-o",
+                "ServerAliveCountMax=6",
                 "--",
                 "user@example.test"
             ]
