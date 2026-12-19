@@ -370,8 +370,14 @@ where
             Ok(())
         })();
         if let Err(err) = step_result {
-            rollback(staged, &written_indices, &created_dirs);
-            return Err(err);
+            let failures = rollback(staged, &written_indices, &created_dirs);
+            if failures.is_empty() {
+                return Err(err);
+            }
+            return Err(err.context(format!(
+                "rolling back also failed, the tree is partly installed: {}",
+                failures.join("; ")
+            )));
         }
         written_indices.push(index);
     }
@@ -379,21 +385,29 @@ where
     Ok(!written_indices.is_empty())
 }
 
-fn rollback(staged: &[StagedWrite], written_indices: &[usize], created_dirs: &[PathBuf]) {
+/// Restores every written file and removes created directories; returns what could not be undone.
+fn rollback(
+    staged: &[StagedWrite],
+    written_indices: &[usize],
+    created_dirs: &[PathBuf],
+) -> Vec<String> {
+    let mut failures = Vec::new();
     for &index in written_indices.iter().rev() {
         let entry = &staged[index];
-        match &entry.original {
-            Some(old_bytes) => {
-                let _ = write_atomic(&entry.path, old_bytes);
-            }
-            None => {
-                let _ = fs::remove_file(&entry.path);
-            }
+        let restored = match &entry.original {
+            Some(old_bytes) => write_atomic(&entry.path, old_bytes),
+            None => fs::remove_file(&entry.path).map_err(anyhow::Error::from),
+        };
+        if let Err(error) = restored {
+            failures.push(format!("{}: {error:#}", entry.path.display()));
         }
     }
     for dir in created_dirs.iter().rev() {
-        let _ = fs::remove_dir(dir);
+        if let Err(error) = fs::remove_dir(dir) {
+            failures.push(format!("{}: {error}", dir.display()));
+        }
     }
+    failures
 }
 
 fn installed_clauses(contracts: &ContractSet) -> Vec<(ClauseKind, &str, &str)> {
@@ -1098,6 +1112,46 @@ mod tests {
                 "tree differed after injected failure at write step {fail_on_write}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_rollback_is_reported_with_the_original_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = copy_example("div");
+        write_candidates(
+            temp.path(),
+            vec![Clause::candidate(
+                "req_y_ne_0",
+                ClauseKind::Requires,
+                "y ≢ 0",
+                256,
+            )],
+        );
+        let mut first: Option<PathBuf> = None;
+        let result = accept_with_writer(
+            temp.path(),
+            &AcceptArgs {
+                ids: Vec::new(),
+                all: true,
+            },
+            |path, bytes| {
+                let Some(first) = &first else {
+                    first = Some(path.to_path_buf());
+                    return write_atomic(path, bytes);
+                };
+                // The restore of the first file cannot create its temporary file.
+                let parent = first.parent().unwrap();
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o500))?;
+                bail!("injected write failure for {}", path.display())
+            },
+        );
+        let parent = first.as_ref().unwrap().parent().unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("rolling back also failed"), "{error}");
+        assert!(error.contains("injected write failure"), "{error}");
     }
 
     #[test]
