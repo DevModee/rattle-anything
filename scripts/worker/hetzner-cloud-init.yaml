@@ -27,6 +27,8 @@ packages:
   - ca-certificates
   - coreutils
   - curl
+  # Upstream's scripts expect GNU tools; Ubuntu's default awk is mawk, and gawk replaces it.
+  - gawk
   - gcc
   - git
   - tar

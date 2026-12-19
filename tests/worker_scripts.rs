@@ -529,3 +529,11 @@ fn bazel_and_rustup_stay_pinned_after_installation() {
     assert!(script.contains("rustup\" set auto-self-update disable\n"));
     assert!(script.contains("bazel run --lockfile_mode=error //tests/programs/cat"));
 }
+
+#[test]
+fn cloud_init_installs_gnu_awk() {
+    let yaml = read("scripts/worker/hetzner-cloud-init.yaml");
+    let packages =
+        &yaml[yaml.find("\npackages:\n").unwrap()..yaml.find("\nwrite_files:\n").unwrap()];
+    assert!(packages.contains("\n  - gawk\n"), "{packages}");
+}
