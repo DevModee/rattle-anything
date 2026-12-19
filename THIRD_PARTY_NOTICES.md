@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This project incorporates ideas and adapted code from the following third-party projects.
+Adapted code in this repository comes from rust-anything only (listed below). Rattle is referenced as an external build-time tool: no Rattle code is included or adapted.
 
 ## rust-anything
 
@@ -41,11 +41,7 @@ SOFTWARE.
 
 ## Rattle
 
-Rattle, Copyright 2026 Anthropic PBC
-
-This product includes software developed at Anthropic PBC.
-
-License: Apache-2.0 (see [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)).
+Rattle is developed by Anthropic PBC, Copyright 2026 Anthropic PBC, licensed under Apache-2.0 (see [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)). rattle-anything invokes Rattle as an external tool at build time on a worker.
 
 No Rattle file is copied into this repository — templates are written against Rattle's public build rules and the project links to Rattle's skills instead of vendoring them.
 
