@@ -6,6 +6,8 @@ license = "MIT"
 description = "Port code to Rattle, compare it against the original, then prove its contracts (unofficial)."
 repository = "https://github.com/fatihuzuntas/rattle-anything"
 readme = "README.md"
+keywords = ["rattle", "verification", "porting", "contracts", "testing"]
+categories = ["development-tools", "command-line-utilities"]
 include = [
     "/src",
     "/templates",
