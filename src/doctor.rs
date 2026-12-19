@@ -8,26 +8,83 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 
 use crate::cli::{DoctorArgs, EXIT_PASS, EXIT_USAGE, EXIT_WORKER, Global};
-use crate::manifest::{WorkerConfig, WorkerKind, load_worker};
+use crate::manifest::{Checked, WorkerConfig, WorkerKind, load_worker};
+use crate::scaffold::BAZEL_VERSION;
 use crate::toolchain::{WorkerUnavailable, capture, fake, ssh::Ssh, ssh::shell_quote};
 
 /// Lowest accepted `MemTotal`. The kernel reserves part of installed RAM, so a 16 GiB
 /// machine reports roughly 15.5 GiB; 15 GiB accepts it and still refuses an 8 GiB one.
 const MIN_RAM_KIB: u64 = 15 * 1024 * 1024;
 
-const WORKER_CHECKS: &str = r#"if test "$(uname -s)" = Linux && test "$(uname -m)" = x86_64 &&
-   grep -Eq '^flags[[:space:]]*:.*[[:space:]]avx2([[:space:]]|$)' /proc/cpuinfo; then
-    printf 'avx2\tyes\n'
+/// Lowest accepted free space under the workdir: Rattle asks for about 10 GB of disk.
+const MIN_DISK_KIB: u64 = 10_000_000_000 / 1024;
+
+/// Cores Rattle's own timings assume; fewer only slows a build down.
+const SUGGESTED_CORES: u64 = 12;
+
+/// The x86-64-v3 features Rattle's code generator assumes; nothing checks them at run time,
+/// and a missing one would end a port with SIGILL, which replay reads as a panic.
+const CPU_FLAGS: &str = "avx avx2 bmi1 bmi2 f16c fma abm movbe xsave";
+
+/// Tools Rattle's build and trials call besides Bazel.
+const WORKER_TOOLS: &str = "git gcc flock nproc sha256sum tar realpath";
+
+const WORKER_CHECKS: &str = r#"digest() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -d ' ' -f 1
+}
+if test "$(uname -s)" = Linux && test "$(uname -m)" = x86_64; then
+    flags=" $(grep -m 1 '^flags' /proc/cpuinfo 2>/dev/null | cut -d : -f 2 | tr '\t' ' ') "
+    missing=
+    for flag in $cpu_flags; do
+        case $flags in
+            *" $flag "*) ;;
+            *) missing="$missing $flag" ;;
+        esac
+    done
+    if test -z "$missing"; then
+        printf 'cpu\tyes\n'
+    else
+        printf 'cpu\tmissing:%s\n' "$missing"
+    fi
 else
-    printf 'avx2\tno\n'
+    printf 'cpu\tnot x86-64 Linux\n'
 fi
 ram=$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null)
 printf 'ram\t%s\n' "$ram"
+printf 'cores\t%s\n' "$(nproc 2>/dev/null)"
+missing=
+for tool in $tools; do
+    command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+done
+printf 'tools\t%s\n' "${missing:- ok}"
+free=$(df -Pk -- "$workdir" 2>/dev/null | awk 'NR == 2 { print $4 }')
+printf 'disk\t%s\n' "$free"
+# Bazelisk picks the Bazel that Rattle's `.bazelversion` names when run in its folder.
 if command -v bazel >/dev/null 2>&1; then
-    version=$(bazel --version 2>/dev/null) || version=
+    version=$(cd -- "${rattle_root:-.}" 2>/dev/null; bazel --version 2>/dev/null) || version=
     printf 'bazel\t%s\n' "$version"
 else
     printf 'bazel\t\n'
+fi
+compiler=
+if test -n "$rattle_root" && test -f "$rattle_root/build/rattle" && test -x "$rattle_root/build/rattle"; then
+    compiler=$(digest < "$rattle_root/build/rattle") || compiler=
+fi
+printf 'compiler\t%s\n' "$compiler"
+if test "$checked" = take; then
+    count=0
+    list=
+    for tar in "$rattle_root"/build/checked/*.tar; do
+        test -f "$tar" || continue
+        count=$((count + 1))
+        list="$list$(digest < "$tar")  ${tar##*/}
+"
+    done
+    if test "$count" -gt 0; then
+        printf 'prechecked\t%s %s\n' "$count" "$(printf '%s' "$list" | digest)"
+    else
+        printf 'prechecked\t\n'
+    fi
 fi
 if test -n "$rattle_root" && test -f "$rattle_root/MODULE.bazel"; then
     revision=$(git -C "$rattle_root" rev-parse HEAD 2>/dev/null) || revision=
@@ -142,8 +199,8 @@ pub fn run(global: &Global, _args: &DoctorArgs) -> Result<i32> {
 /// Runs the doctor's worker checks before a proved build and returns the Rattle revision.
 ///
 /// A proved build needs `rattle_rev` set to the full commit hash of the checkout, and every
-/// check (x86-64 Linux with AVX2, RAM, Bazel, revision, a clean checkout whose top level or
-/// `rattle` folder is `rattle_root`) to pass. Failed checks are reported
+/// check (an x86-64-v3 Linux CPU, RAM, tools, disk, Bazel 9.3.1, revision, a clean checkout
+/// whose top level or `rattle` folder is `rattle_root`, and the bootstrapped compiler) to pass. Failed checks are reported
 /// as [`WorkerUnavailable`].
 pub(crate) fn preflight(config: &WorkerConfig) -> Result<String> {
     let pin = config.proof_pin()?;
@@ -209,7 +266,15 @@ fn probe_script(config: &WorkerConfig) -> String {
         .as_deref()
         .and_then(Path::to_str)
         .unwrap_or_default();
-    format!("rattle_root={}\n{WORKER_CHECKS}", shell_quote(root))
+    let workdir = config.workdir.clone().unwrap_or_else(std::env::temp_dir);
+    format!(
+        "rattle_root={}\nworkdir={}\nchecked={}\ncpu_flags={}\ntools={}\n{WORKER_CHECKS}",
+        shell_quote(root),
+        shell_quote(&workdir.to_string_lossy()),
+        config.checked.as_str(),
+        shell_quote(CPU_FLAGS),
+        shell_quote(WORKER_TOOLS),
+    )
 }
 
 fn worker_checks(
@@ -239,8 +304,11 @@ fn worker_checks(
             .find_map(|(name, value)| (name == key).then_some(value))
             .unwrap_or_default()
     };
-    let avx2 = field("avx2") == "yes";
+    let cpu = field("cpu");
     let ram = field("ram").parse::<u64>().ok();
+    let cores = field("cores").parse::<u64>().ok();
+    let tools = field("tools").trim();
+    let disk = field("disk").parse::<u64>().ok();
     let bazel = field("bazel");
     let revision = field("revision");
     // The same rule as `preflight`: a full pin, compared ignoring case.
@@ -258,15 +326,19 @@ fn worker_checks(
             Ok(_) => revision.to_owned(),
         }
     };
-    vec![
+    let expected_bazel = format!("bazel {BAZEL_VERSION}");
+    let workdir = config.workdir.clone().unwrap_or_else(std::env::temp_dir);
+    let mut checks = vec![
         Check::new(reachability, true, "reachable"),
         Check::new(
-            "AVX2",
-            avx2,
-            if avx2 {
-                "x86-64 Linux with AVX2"
-            } else {
-                "requires x86-64 Linux with AVX2"
+            "CPU",
+            cpu == "yes",
+            match cpu {
+                "yes" => "x86-64 Linux with every x86-64-v3 feature".to_owned(),
+                "" => "could not read the CPU".to_owned(),
+                detail => {
+                    format!("{detail}; Rattle needs x86-64 Linux with x86-64-v3 ({CPU_FLAGS})")
+                }
             },
         ),
         Check::new(
@@ -282,18 +354,85 @@ fn worker_checks(
                 },
             ),
         ),
+        // Fewer cores only make a build slower, so this never fails.
+        Check::new(
+            "cores",
+            true,
+            match cores {
+                Some(cores) if cores >= SUGGESTED_CORES => format!("{cores}"),
+                Some(cores) => format!(
+                    "{cores}; warning: Rattle's timings assume {SUGGESTED_CORES}, so builds will be slower"
+                ),
+                None => "unknown".to_owned(),
+            },
+        ),
+        Check::new(
+            "tools",
+            tools == "ok",
+            if tools == "ok" {
+                WORKER_TOOLS.to_owned()
+            } else {
+                format!("missing: {tools}")
+            },
+        ),
+        Check::new(
+            "disk",
+            disk.is_some_and(|disk| disk >= MIN_DISK_KIB),
+            disk.map_or_else(
+                || format!("could not read free space under {}", workdir.display()),
+                |disk| {
+                    format!(
+                        "{:.1} GB free under {}, 10 GB required",
+                        disk as f64 * 1024.0 / 1e9,
+                        workdir.display()
+                    )
+                },
+            ),
+        ),
         Check::new(
             "bazel",
-            !bazel.is_empty(),
-            if bazel.is_empty() {
-                "missing or failed to start"
-            } else {
-                bazel
+            bazel == expected_bazel,
+            match bazel {
+                "" => "missing or failed to start".to_owned(),
+                found if found == expected_bazel => found.to_owned(),
+                found => format!(
+                    "{found}; Rattle needs {expected_bazel}, as Bazelisk installed as `bazel` picks"
+                ),
             },
         ),
         Check::new("Rattle revision", revision_ok, revision_detail),
         checkout_check(field("checkout")),
-    ]
+        compiler_check(field("compiler")),
+    ];
+    if config.checked == Checked::Take {
+        let prechecked = field("prechecked");
+        checks.push(Check::new(
+            "prechecked proofs",
+            !prechecked.is_empty(),
+            match prechecked.split_once(' ') {
+                Some((count, digest)) => format!("{count} in build/checked, sha256 {digest}"),
+                None => "checked = \"take\" needs build/checked/*.tar from Rattle's release; \
+                         ./bootstrap.sh does not make them"
+                    .to_owned(),
+            },
+        ));
+    }
+    checks
+}
+
+// `./bootstrap.sh` installs the compiler only at its end, and Rattle's Bazel rules read it.
+fn compiler_check(compiler: &str) -> Check {
+    let ok = compiler.len() == 64 && compiler.bytes().all(|byte| byte.is_ascii_hexdigit());
+    Check::new(
+        "Rattle compiler",
+        ok,
+        if ok {
+            format!("build/rattle sha256 {compiler}")
+        } else {
+            "build/rattle is missing; run Rattle's ./bootstrap.sh and wait for it to finish"
+                .to_owned()
+        },
+    )
 }
 
 // The revision names the checked-in build inputs only for a clean checkout: `rattle_root` is
@@ -478,17 +617,26 @@ case "$W06_SSH_SCENARIO" in
   unreachable) echo 'connection refused' >&2; exit 255 ;;
   timeout) exec sleep 8 ;;
 esac
-avx2=yes ram=33554432 bazel='bazel 9.3.1' revision=ABCDEF1234567890ABCDEF1234567890ABCDEF12
+cpu=yes ram=33554432 cores=16 tools=' ok' disk=52428800 bazel='bazel 9.3.1'
+revision=ABCDEF1234567890ABCDEF1234567890ABCDEF12
+compiler=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 case "$W06_SSH_SCENARIO" in
-  avx2) avx2=no ;;
+  cpu) cpu='missing: bmi2 movbe' ;;
   ram) ram=1024 ;;
   ram16) ram=16303000 ;;
+  cores) cores=4 ;;
+  tools) tools=' gcc flock' ;;
+  disk) disk=1048576 ;;
   bazel) bazel= ;;
+  bazel8) bazel='bazel 8.4.2' ;;
   revision) revision=badf00d1234567890abcdef1234567890abcdef1 ;;
   dirty) checkout='modified or untracked files:  M MODULE.bazel ' ;;
+  compiler) compiler= ;;
 esac
-printf 'avx2\t%s\nram\t%s\nbazel\t%s\nrevision\t%s\ncheckout\t%s\n' \
-  "$avx2" "$ram" "$bazel" "$revision" "${checkout:-clean}"
+printf 'cpu\t%s\nram\t%s\ncores\t%s\ntools\t%s\ndisk\t%s\nbazel\t%s\n' \
+  "$cpu" "$ram" "$cores" "$tools" "$disk" "$bazel"
+printf 'revision\t%s\ncheckout\t%s\ncompiler\t%s\n' \
+  "$revision" "${checkout:-clean}" "$compiler"
 "#,
         )
         .unwrap();
@@ -517,14 +665,24 @@ timeout_s = 1
             ),
             ("timeout", EXIT_WORKER, "SSH reachability", "timed out"),
             (
-                "avx2",
+                "cpu",
                 EXIT_WORKER,
-                "AVX2",
-                "requires x86-64 Linux with AVX2",
+                "CPU",
+                "missing: bmi2 movbe; Rattle needs x86-64 Linux with x86-64-v3",
             ),
             ("ram", EXIT_WORKER, "RAM", "16 GiB required"),
             ("ram16", EXIT_PASS, "", ""),
+            ("cores", EXIT_PASS, "", ""),
+            ("tools", EXIT_WORKER, "tools", "missing: gcc flock"),
+            ("disk", EXIT_WORKER, "disk", "10 GB required"),
             ("bazel", EXIT_WORKER, "bazel", "missing"),
+            ("bazel8", EXIT_WORKER, "bazel", "Rattle needs bazel 9.3.1"),
+            (
+                "compiler",
+                EXIT_WORKER,
+                "Rattle compiler",
+                "build/rattle is missing",
+            ),
             (
                 "revision",
                 EXIT_WORKER,
@@ -557,6 +715,15 @@ timeout_s = 1
                 .iter()
                 .filter(|check| check["ok"] == false)
                 .collect();
+            if scenario == "cores" {
+                let cores = report["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|check| check["name"] == "cores")
+                    .unwrap();
+                assert!(cores["detail"].as_str().unwrap().contains("warning"));
+            }
             if exit == EXIT_PASS {
                 assert!(failures.is_empty());
             } else {
@@ -568,5 +735,30 @@ timeout_s = 1
                 );
             }
         }
+    }
+
+    #[test]
+    fn checked_take_needs_prechecked_proofs() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut config = WorkerConfig::new(WorkerKind::Local);
+        config.rattle_root = Some("/opt/rattle".into());
+        let probe = |prechecked: &str| {
+            Ok(Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: format!("prechecked\t{prechecked}\n").into_bytes(),
+                stderr: Vec::new(),
+            })
+        };
+        let find = |checks: Vec<Check>| {
+            checks
+                .into_iter()
+                .find(|check| check.name == "prechecked proofs")
+        };
+        assert!(find(worker_checks(probe(""), &config, "local worker")).is_none());
+        config.checked = Checked::Take;
+        let check = find(worker_checks(probe(""), &config, "local worker")).unwrap();
+        assert!(!check.ok && check.detail.contains("build/checked"));
+        let check = find(worker_checks(probe("2 abc"), &config, "local worker")).unwrap();
+        assert!(check.ok && check.detail.contains("2 in build/checked, sha256 abc"));
     }
 }

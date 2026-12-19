@@ -4,7 +4,9 @@ Proofs need a real Rattle build. Without one, only the fake toolchain is availab
 
 ## Requirements
 
-- x86-64 Linux with AVX2.
+- x86-64 Linux with AVX2 and the rest of x86-64-v3 (AVX, BMI1, BMI2, F16C, FMA, LZCNT, MOVBE, XSAVE), which Rattle's code generator assumes and nothing checks at run time.
+- About 10 GB of free disk under `workdir`, network access, `gcc`, `git`, `flock`, `nproc`, `sha256sum`, `tar` and `realpath`, and [Bazelisk](https://github.com/bazelbuild/bazelisk) installed as `bazel`, so the Bazel 9.3.1 that Rattle's `.bazelversion` names is the one that runs.
+- Rattle's build assumes 12 cores; fewer work, only more slowly.
 - 16 GiB RAM to run builds; 32 GiB and roughly 4-6 hours to bootstrap Rattle. See [Rattle's README](https://github.com/anthropics/rattle/blob/main/rattle/README.md) for the authoritative requirements.
 - A checkout of Rattle on the worker. `rattle_root` is the folder containing Rattle's `MODULE.bazel`: in Rattle's repository that is its `rattle` folder (for example `/home/rattle/rattle/rattle`), which reads `antt` and `x86-model` beside it. `rattle_root` must be the top level of a Git checkout or that `rattle` folder. A proved build needs the whole checkout clean: `git status --porcelain --untracked-files=all`, run at its top level, must print nothing, so the pinned revision names every checked-in build input. Ignored files, such as the bootstrapped `build/rattle` and `user.bazelrc`, are not covered by the revision.
 
@@ -66,4 +68,4 @@ workdir = "/home/build/work"
 rattle-anything doctor
 ```
 
-`doctor` names the worker, how it was selected and the file that defined it, then checks local tools and the worker: reachability, AVX2, RAM, bazel, the Rattle revision against `rattle_rev`, and a clean checkout whose top level, or its `rattle` folder, is `rattle_root`. A failed check exits 3; a missing or abbreviated `rattle_rev` exits 2.
+`doctor` names the worker, how it was selected and the file that defined it, then checks local tools and the worker: reachability, an x86-64-v3 CPU, RAM, cores (a warning only), the tools above, 10 GB free under `workdir`, `bazel --version` run in `rattle_root` printing `bazel 9.3.1`, the Rattle revision against `rattle_rev`, a clean checkout whose top level, or its `rattle` folder, is `rattle_root`, and the bootstrapped compiler `build/rattle`, whose sha256 it prints. With `checked = "take"` it also needs `build/checked/*.tar` and prints how many there are and one sha256 over them. A failed check exits 3; a missing or abbreviated `rattle_rev` exits 2.
