@@ -106,6 +106,9 @@ impl std::error::Error for WorkerUnavailable {}
 const BAZEL_UNAVAILABLE: i32 = 125;
 /// Bazel disk cache shared by every stage under a worker's workdir.
 const DISK_CACHE: &str = "rattle-anything-disk-cache";
+/// Parent of each project's `RATTLE_DEV_STATE`, where a `.dev` trial keeps AnTT's cache
+/// between runs. No build reads it, so no verdict rests on it.
+const DEV_STATE: &str = "rattle-anything-dev-state";
 const PORT: &str = "port/src/lib.rt";
 const GUARD: &str = "guard/src/lib.rt";
 const HARNESS: &str = "harness/src/main.rs";
@@ -287,31 +290,69 @@ impl Toolchain for Local {
         snapshot(workspace, &stage.path.join("source"), root)?;
         let output = stage.path.join("build");
         fs::create_dir(&output)?;
-        let disk_cache = disk_cache(&stage.path, self.config.workdir.is_none())?;
+        let shared = self.config.workdir.is_none();
+        let parent = stage.path.parent().expect("stage directory has a parent");
+        let disk_cache = private_dir(&stage.path, parent, DISK_CACHE, shared)?;
+        let dev_state = private_dir(&stage.path, parent, DEV_STATE, shared)?;
+        let dev_state = private_dir(
+            &stage.path,
+            &dev_state,
+            &format!("dev-{}", project_slug(workspace)),
+            false,
+        )?;
         Ok(Box::new(LocalStage {
             stage,
             output,
             disk_cache,
+            dev_state,
             timeout: Duration::from_secs(self.config.timeout_s),
+            build_timeout: Duration::from_secs(self.config.build_timeout_s),
             config: self.config.clone(),
             binary: None,
         }))
     }
 }
 
-// The cache sits beside the stage. Under the shared temporary directory its name carries the
-// user id. Either way it must be a directory of ours that no one else can write, so another
-// local user cannot plant action-cache entries that a proved build would reuse.
-fn disk_cache(stage: &Path, shared_parent: bool) -> Result<PathBuf> {
-    let parent = stage.parent().expect("stage directory has a parent");
+// The project's name as it may appear in a worker path: at most 48 of `[A-Za-z0-9._-]`.
+pub(crate) fn project_slug(workspace: &Path) -> String {
+    let project = if workspace.file_name().is_some_and(|name| name == "rattle") {
+        workspace.parent().and_then(Path::file_name)
+    } else {
+        workspace.file_name()
+    };
+    let slug: String = project
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .take(48)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if slug.is_empty() {
+        "project".to_owned()
+    } else {
+        slug
+    }
+}
+
+// The disk cache and the trials' state sit beside the stage. Under the shared temporary
+// directory their names carry the user id. Either way each must be a directory of ours that no
+// one else can write, so another local user cannot plant action-cache entries that a proved
+// build would reuse.
+fn private_dir(stage: &Path, parent: &Path, name: &str, shared_parent: bool) -> Result<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         let owner = fs::metadata(stage)?.uid();
         let cache = if shared_parent {
-            parent.join(format!("{DISK_CACHE}-{owner}"))
+            parent.join(format!("{name}-{owner}"))
         } else {
-            parent.join(DISK_CACHE)
+            parent.join(name)
         };
         match fs::DirBuilder::new().mode(0o700).create(&cache) {
             Ok(()) => {}
@@ -326,15 +367,15 @@ fn disk_cache(stage: &Path, shared_parent: bool) -> Result<PathBuf> {
             metadata.is_dir()
                 && metadata.uid() == owner
                 && metadata.permissions().mode() & 0o022 == 0,
-            "Bazel disk cache {} must be a directory you own that others cannot write",
+            "{} must be a directory you own that others cannot write",
             cache.display()
         );
         Ok(cache)
     }
     #[cfg(not(unix))]
     {
-        let _ = shared_parent;
-        Ok(parent.join(DISK_CACHE))
+        let _ = (stage, shared_parent);
+        Ok(parent.join(name))
     }
 }
 
@@ -342,7 +383,9 @@ struct LocalStage {
     stage: TempDir,
     output: PathBuf,
     disk_cache: PathBuf,
+    dev_state: PathBuf,
     timeout: Duration,
+    build_timeout: Duration,
     config: WorkerConfig,
     binary: Option<PathBuf>,
 }
@@ -368,7 +411,10 @@ impl Staged for LocalStage {
             .arg(format!("--symlink_prefix={}/bazel-", self.output.display()))
             .args(args)
             .current_dir(self.stage.path.join("source"));
-        let output = capture(&mut command, self.timeout, None)?;
+        if let BuildMode::Trial { .. } = mode {
+            command.env("RATTLE_DEV_STATE", &self.dev_state);
+        }
+        let output = capture(&mut command, self.build_timeout, None)?;
         let mut report = BuildReport::new(&output, &mode, &self.stage.id, Some(checked), facts);
         if let Some(failure) = worker_failure(&mode, output.status, &report.log) {
             return Err(failure.into());
@@ -1043,7 +1089,8 @@ done"#;
         let temp = tempfile::tempdir().unwrap();
         let stage = temp.path().join("stage");
         fs::create_dir(&stage).unwrap();
-        let cache = disk_cache(&stage, true).unwrap();
+        let disk_cache = |shared| private_dir(&stage, temp.path(), DISK_CACHE, shared);
+        let cache = disk_cache(true).unwrap();
         assert!(
             cache
                 .file_name()
@@ -1056,11 +1103,17 @@ done"#;
             0o700
         );
         fs::set_permissions(&cache, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(disk_cache(&stage, true).is_err());
+        assert!(disk_cache(true).is_err());
         let shared = temp.path().join(DISK_CACHE);
         fs::create_dir(&shared).unwrap();
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(disk_cache(&stage, false).unwrap(), shared);
+        assert_eq!(disk_cache(false).unwrap(), shared);
+        // Each project's trial state is private too.
+        let state = private_dir(&stage, &shared, "dev-max", false).unwrap();
+        assert_eq!(
+            fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     #[test]

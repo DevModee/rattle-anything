@@ -29,6 +29,7 @@ workdir = "/home/build/work"
 rattle_rev = "<full 40- or 64-digit commit hash>"
 # rattle_sha256 = "<sha256 of build/rattle, as doctor prints it>"
 timeout_s = 300
+build_timeout_s = 3600
 checked = "off"
 ```
 
@@ -40,10 +41,17 @@ checked = "off"
 | `workdir` | directory for staged builds |
 | `rattle_rev` | full 40- or 64-digit commit hash of the Rattle checkout, compared ignoring case; required for a proved build, which runs the `doctor` checks first and refuses on any failure, a different revision or a dirty checkout. Missing or abbreviated, `gate`, `prove`, `compare --proved` and `doctor` exit 2 before anything is staged |
 | `rattle_sha256` | optional sha256 of the bootstrapped `build/rattle`. The revision does not cover that file, since Git ignores it; `doctor` prints its digest and a proved build records it in `contracts.toml` and the gate's verdict line. Set, a different compiler fails the checks |
-| `timeout_s` | invocation timeout in seconds, default 300, at most 86400; a replayed case gets at most 10 s |
+| `timeout_s` | timeout in seconds of the checks, staging and replay, default 300, at most 86400; a replayed case gets at most 10 s |
+| `build_timeout_s` | timeout in seconds of one Bazel build or trial, default 3600, at most 86400. The first build on a worker compiles AnTT and checks Rattle's logic and standard library, about 5 minutes on 12 cores by Rattle's own estimate, before it gets to the port |
 | `checked` | `off` (default) or `take`; `take` trusts prechecked proofs and the verdict says so |
 
 Paths must be absolute, match `[A-Za-z0-9._/-]` and contain no `..`; staged paths must also resolve under `workdir`, while `rattle_root` may live elsewhere. For ssh, `host`, `rattle_root` and `workdir` are required; for local, `rattle_root` is required and `workdir` defaults to the system temporary directory. Without a `workdir`, the local Bazel disk cache is `rattle-anything-disk-cache-UID` there; it is created `0700`, and a cache you do not own or that others can write is refused.
+
+### Build caches
+
+Every staged build gets a fresh Bazel output base, deleted with the stage, but they all share one Bazel disk cache under `workdir` (`rattle-anything-disk-cache`), so AnTT's compilation and the checks of Rattle's logic and standard library are paid once per worker; later builds still start a Bazel server and analyze. A trial (`prove --only`) also keeps AnTT's cache for each project in `workdir/rattle-anything-dev-state/dev-<project>/`, created `0700` and passed to Rattle's `.dev` target as `RATTLE_DEV_STATE`, so later trials skip what has not changed. No build reads that cache, so no verdict rests on it.
+
+To warm a new worker before the first real build, run any proved build, for example `rattle-anything prove` on the `examples/max` copy that `scripts/worker/demo-real.sh` makes.
 
 ### Named profiles
 

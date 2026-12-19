@@ -216,6 +216,10 @@ pub struct WorkerConfig {
     /// Invocation timeout in seconds. Defaults to 300.
     #[serde(default = "worker_timeout")]
     pub timeout_s: u64,
+    /// Timeout of one Bazel build or trial in seconds. Defaults to 3600: a cold first build
+    /// compiles AnTT and checks Rattle's logic and standard library.
+    #[serde(default = "build_timeout")]
+    pub build_timeout_s: u64,
     /// Checked-proof mode. Defaults to off.
     #[serde(default)]
     pub checked: Checked,
@@ -223,6 +227,10 @@ pub struct WorkerConfig {
 
 const fn worker_timeout() -> u64 {
     300
+}
+
+const fn build_timeout() -> u64 {
+    3600
 }
 
 /// Longest accepted worker timeout, one day.
@@ -267,6 +275,7 @@ impl WorkerConfig {
             rattle_rev: None,
             rattle_sha256: None,
             timeout_s: worker_timeout(),
+            build_timeout_s: build_timeout(),
             checked: Checked::default(),
         }
     }
@@ -304,6 +313,11 @@ impl WorkerConfig {
             (1..=MAX_WORKER_TIMEOUT_S).contains(&self.timeout_s),
             "worker timeout_s must be between 1 and {MAX_WORKER_TIMEOUT_S}, got {}",
             self.timeout_s
+        );
+        ensure!(
+            (1..=MAX_WORKER_TIMEOUT_S).contains(&self.build_timeout_s),
+            "worker build_timeout_s must be between 1 and {MAX_WORKER_TIMEOUT_S}, got {}",
+            self.build_timeout_s
         );
         Ok(())
     }
@@ -804,6 +818,7 @@ mod tests {
                 "workdir = '/srv/builds'\n",
                 "rattle_rev = '3237c1496bb7566637d2bacf51c67d8c984d4e56'\n",
                 "timeout_s = 75\n",
+                "build_timeout_s = 7200\n",
                 "checked = 'take'\n",
                 "rattle_sha256 = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\n",
                 "[workers.fast]\n",
@@ -824,6 +839,7 @@ mod tests {
                     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()
                 ),
                 timeout_s: 75,
+                build_timeout_s: 7200,
                 checked: Checked::Take,
             }
         );
@@ -857,6 +873,8 @@ mod tests {
             ("timeout_s = 86400\n", true),
             ("timeout_s = 0\n", false),
             ("timeout_s = 86401\n", false),
+            ("build_timeout_s = 86400\n", true),
+            ("build_timeout_s = 0\n", false),
         ] {
             let project = tempfile::tempdir().unwrap();
             fs::write(

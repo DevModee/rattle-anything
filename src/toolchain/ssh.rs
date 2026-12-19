@@ -10,8 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    BAZEL_UNAVAILABLE, BuildMode, BuildReport, DISK_CACHE, PortOutcome, Runtime, Staged, TempDir,
-    Toolchain, WorkerUnavailable, capture, case_timeout, nonce, replay, snapshot, worker_failure,
+    BAZEL_UNAVAILABLE, BuildMode, BuildReport, DEV_STATE, DISK_CACHE, PortOutcome, Runtime, Staged,
+    TempDir, Toolchain, WorkerUnavailable, capture, case_timeout, nonce, project_slug, replay,
+    snapshot, worker_failure,
 };
 use crate::manifest::{WorkerConfig, WorkerKind, sha256};
 use crate::model::ScalarType;
@@ -81,31 +82,14 @@ impl Ssh {
             .with_context(|| format!("reading {}", archive_path.display()))?;
 
         let digest = sha256(&archive);
-        let project = if workspace.file_name().is_some_and(|name| name == "rattle") {
-            workspace.parent().and_then(Path::file_name)
-        } else {
-            workspace.file_name()
-        };
-        let slug: String = project
-            .unwrap_or_default()
-            .to_string_lossy()
-            .chars()
-            .take(48)
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
-                    ch
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        let slug = if slug.is_empty() { "project" } else { &slug };
+        let slug = project_slug(workspace);
         let name = format!("{slug}-{digest}-{}", nonce());
         let remote_dir = workdir.join(&name);
         Ok(SshPlan {
             remote_dir,
             workdir,
             name,
+            slug,
             checked: self.config.checked,
             connection: self.connection.clone(),
             archive,
@@ -148,6 +132,7 @@ pub struct SshPlan {
     pub remote_dir: PathBuf,
     workdir: PathBuf,
     name: String,
+    slug: String,
     checked: crate::manifest::Checked,
     connection: Connection,
     archive: Vec<u8>,
@@ -229,8 +214,16 @@ impl SshPlan {
                 binary.display()
             )
         });
+        // A trial keeps AnTT's cache in the project's own state folder, as locally.
+        let state = match mode {
+            BuildMode::Trial { .. } => format!(
+                "state=\"${{base%/}}/{DEV_STATE}/dev-{}\"\nmkdir -p -m 700 -- \"${{base%/}}/{DEV_STATE}\" \"$state\"\nexport RATTLE_DEV_STATE=\"$state\"\n",
+                self.slug
+            ),
+            _ => String::new(),
+        };
         Ok(self.argv(&format!(
-            "cd -- \"$dir/source\"\ncommand -v bazel >/dev/null 2>&1 || {{ echo 'bazel is missing' >&2; exit {BAZEL_UNAVAILABLE}; }}\nbazel --batch --output_base=\"$dir/build/bazel-output\" {verb} --disk_cache=\"${{base%/}}/{DISK_CACHE}\" --symlink_prefix=\"$dir/build/bazel-\" {args} || exit \"$?\"{binary}"
+            "{state}cd -- \"$dir/source\"\ncommand -v bazel >/dev/null 2>&1 || {{ echo 'bazel is missing' >&2; exit {BAZEL_UNAVAILABLE}; }}\nbazel --batch --output_base=\"$dir/build/bazel-output\" {verb} --disk_cache=\"${{base%/}}/{DISK_CACHE}\" --symlink_prefix=\"$dir/build/bazel-\" {args} || exit \"$?\"{binary}"
         ), true))
     }
 
@@ -289,7 +282,16 @@ impl Connection {
     }
 
     fn capture(&self, argv: &[OsString], payload: Option<Vec<u8>>) -> Result<Output> {
-        let output = capture(&mut command(argv), self.timeout, payload)
+        self.capture_within(argv, payload, self.timeout)
+    }
+
+    fn capture_within(
+        &self,
+        argv: &[OsString],
+        payload: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<Output> {
+        let output = capture(&mut command(argv), timeout, payload)
             .with_context(|| format!("SSH worker {}", self.host))?;
         if output.status.code() == Some(255) {
             return Err(WorkerUnavailable(format!(
@@ -323,7 +325,11 @@ impl Staged for SshStage {
             _ => None,
         };
         let argv = self.plan.build_argv(&mode)?;
-        let output = self.plan.connection.capture(&argv, None)?;
+        let output = self.plan.connection.capture_within(
+            &argv,
+            None,
+            Duration::from_secs(self.config.build_timeout_s),
+        )?;
         if output.status.code() == Some(BAZEL_UNAVAILABLE) {
             return Err(WorkerUnavailable(format!(
                 "SSH build could not start: {}",
@@ -485,10 +491,18 @@ mod tests {
                 .contains("//harness:harness.fast")
         );
         let trial = BuildMode::Trial { only: "max".into() };
+        let script = planned_script(&first.build_argv(&trial).unwrap());
         assert!(
-            planned_script(&first.build_argv(&trial).unwrap())
-                .contains("'//port:port.dev' '--' '--only' 'max'")
+            script.contains("'//port:port.dev' '--' '--only' 'max'"),
+            "{script}"
         );
+        let project = project_slug(&workspace);
+        assert!(
+            script.contains("export RATTLE_DEV_STATE=\"$state\"\n")
+                && script.contains(&format!("rattle-anything-dev-state/dev-{project}\"")),
+            "{script}"
+        );
+        assert!(!bazel.contains("RATTLE_DEV_STATE"), "{bazel}");
         assert!(first.replay_argv(&trial).is_none());
         assert!(
             first
