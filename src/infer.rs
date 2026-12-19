@@ -21,12 +21,15 @@ pub const SUGGEST_ONLY: &str = "recorded cases only suggest contracts";
 /// Symbolic pinning summary over a set of recorded inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Pinning {
-    /// Inputs for which the chosen clauses admit exactly one result.
+    /// Inputs for which the chosen clauses admit exactly one result. With an opaque
+    /// `requires` this is only an upper bound: see [`Pinning::known`].
     pub pinned: usize,
     /// Total inputs evaluated.
     pub total: usize,
     /// Number of chosen clauses that could not be analyzed symbolically.
     pub opaque_clauses: usize,
+    /// How many of the opaque clauses are `requires`, whose inputs the engine cannot tell.
+    pub opaque_requires: usize,
 }
 
 impl Pinning {
@@ -44,8 +47,26 @@ impl Pinning {
         self.share() * 100.0
     }
 
-    /// Formats as `PINNED/TOTAL (P%)`, adding the opaque clause count when there are any.
+    /// Whether `pinned` is exact. An opaque `requires` may reject inputs the engine counted
+    /// as pinned, so the pinning is then unknown rather than a percentage.
+    pub fn known(self) -> bool {
+        self.opaque_requires == 0
+    }
+
+    /// Formats as `PINNED/TOTAL (P%)`, adding the opaque clause count when there are any, or
+    /// as `unknown (at most PINNED/TOTAL; ...)` when an opaque `requires` hides the inputs.
     pub fn summary(self) -> String {
+        if !self.known() {
+            let noun = |count: usize| if count == 1 { "clause" } else { "clauses" };
+            return format!(
+                "unknown (at most {}/{}; {} opaque {}, {} of them requires)",
+                self.pinned,
+                self.total,
+                self.opaque_clauses,
+                noun(self.opaque_clauses),
+                self.opaque_requires
+            );
+        }
         let mut text = format!("{}/{} ({:.1}%", self.pinned, self.total, self.percent());
         if self.opaque_clauses > 0 {
             let noun = if self.opaque_clauses == 1 {
@@ -587,12 +608,18 @@ fn compute_pinning_slices(sig: &Sig, inputs: &[&[Value]], clauses: &[Clause]) ->
     let mut requires_preds = Vec::new();
     let mut ensures_preds = Vec::new();
     let mut opaque_clauses = 0usize;
+    let mut opaque_requires = 0usize;
 
     for clause in clauses {
         match parse_clause(sig, clause.kind(), clause.text()) {
             Some(ParsedClause::Requires(pred)) => requires_preds.push(pred),
             Some(ParsedClause::Ensures(pred)) => ensures_preds.push(pred),
-            None => opaque_clauses += 1,
+            None => {
+                opaque_clauses += 1;
+                if clause.kind() == ClauseKind::Requires {
+                    opaque_requires += 1;
+                }
+            }
         }
     }
 
@@ -632,6 +659,7 @@ fn compute_pinning_slices(sig: &Sig, inputs: &[&[Value]], clauses: &[Clause]) ->
         pinned,
         total: inputs.len(),
         opaque_clauses: opaque_clauses + unanalysed.iter().filter(|&&skipped| skipped).count(),
+        opaque_requires,
     }
 }
 
@@ -1763,6 +1791,25 @@ mod tests {
         let pin_vac = compute_pinning(&sig, &cases, &vacuous);
         assert_eq!(pin_vac.pinned, 0);
         assert_eq!(pin_vac.total, cases.len());
+
+        // An impossible `requires` the engine cannot parse must not leave 100% pinning.
+        let hidden = vec![
+            Clause::candidate("never", ClauseKind::Requires, "x ≡ 0 × x ≡ 1", 0),
+            Clause::candidate("same", ClauseKind::Ensures, "result ≡ x", 0),
+        ];
+        assert!(is_clause_opaque(&sig, &hidden[0]));
+        let pin_hidden = compute_pinning(&sig, &cases, &hidden);
+        assert!(!pin_hidden.known());
+        assert_eq!(pin_hidden.opaque_requires, 1);
+        assert_eq!(
+            pin_hidden.summary(),
+            format!(
+                "unknown (at most {0}/{0}; 1 opaque clause, 1 of them requires)",
+                cases.len()
+            )
+        );
+        assert!(!pin_hidden.summary().contains('%'));
+        assert!(pin.known());
     }
 
     #[test]
