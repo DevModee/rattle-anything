@@ -498,6 +498,29 @@ pub fn f(x: u8) -> u8
             ),
             [Outcome::Ok(Value::UInt(3)), Outcome::Skip]
         );
+
+        let flag = scaffolded(
+            "both",
+            "(x: u8, f: bool) -> bool",
+            None,
+            "//! The port.\n\npub fn both(x: u8, f: bool) -> bool {\n    f && x > 3\n}\n",
+        );
+        assert_eq!(
+            replay_scaffolded(
+                &flag,
+                &[
+                    &[Value::UInt(4), Value::Bool(true)],
+                    &[Value::UInt(4), Value::Bool(false)],
+                    &[Value::UInt(3), Value::Bool(true)],
+                ],
+                ScalarType::Bool,
+            ),
+            [
+                Outcome::Ok(Value::Bool(true)),
+                Outcome::Ok(Value::Bool(false)),
+                Outcome::Ok(Value::Bool(false)),
+            ]
+        );
     }
 
     #[test]

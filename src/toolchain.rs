@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::manifest::{Checked, WorkerConfig, WorkerKind};
-use crate::model::{Outcome, ScalarType, Value};
+use crate::model::{Outcome, ScalarType};
 
 /// A replay result using the shared behavior comparison type.
 pub use crate::model::Outcome as PortOutcome;
@@ -93,17 +93,6 @@ impl std::fmt::Display for WorkerUnavailable {
 }
 
 impl std::error::Error for WorkerUnavailable {}
-
-/// Encodes the case's scalars for the harness. Booleans use decimal 0 or 1.
-pub fn case_line(args: &[Value]) -> String {
-    args.iter()
-        .map(|value| match value {
-            Value::UInt(value) => value.to_string(),
-            Value::Bool(value) => u8::from(*value).to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
 
 const BAZEL_UNAVAILABLE: i32 = 125;
 const PORT: &str = "port/src/lib.rt";
@@ -709,24 +698,10 @@ fn arithmetic_panic(stderr: &str) -> bool {
     })
 }
 
+// Lines follow `model::wire_args` and `Outcome::from_wire_line`: decimals and `true`/`false`.
 fn decode_response(response: &str, result: ScalarType) -> Result<Outcome> {
-    let line = response
-        .strip_suffix('\n')
-        .context("unterminated harness response")?;
-    if line == "skip" {
-        return Ok(Outcome::Skip);
-    }
-    let value = line
-        .strip_prefix("ok ")
-        .with_context(|| format!("invalid harness response {line:?}"))?;
-    if result == ScalarType::Bool {
-        return Ok(Outcome::Ok(Value::Bool(match value {
-            "0" => false,
-            "1" => true,
-            _ => bail!("expected decimal 0 or 1 from the Boolean harness, got {value:?}"),
-        })));
-    }
-    Ok(Outcome::Ok(result.parse_value(value)?))
+    ensure!(response.ends_with('\n'), "unterminated harness response");
+    Outcome::from_wire_line(response, result)
 }
 
 fn replay(
@@ -741,12 +716,13 @@ fn replay(
         ensure!(
             (1..=3).contains(&tokens.len())
                 && tokens.iter().all(|token| {
-                    !token.is_empty()
-                        && token.len() <= 20
-                        && token.bytes().all(|byte| byte.is_ascii_digit())
-                        && token.parse::<u64>().is_ok()
+                    matches!(*token, "true" | "false")
+                        || (!token.is_empty()
+                            && token.len() <= 20
+                            && token.bytes().all(|byte| byte.is_ascii_digit())
+                            && token.parse::<u64>().is_ok())
                 }),
-            "invalid decimal harness input {line:?}"
+            "invalid harness input {line:?}"
         );
     }
     let mut outcomes = Vec::with_capacity(lines.len());
@@ -774,31 +750,49 @@ fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Value, wire_args};
 
+    #[cfg(unix)]
     #[test]
-    fn decimal_boolean_protocol() {
+    fn boolean_protocol_matches_the_model_wire_format() {
         assert_eq!(
-            case_line(&[Value::Bool(false), Value::UInt(42), Value::Bool(true)]),
-            "0 42 1"
-        );
-        assert_eq!(
-            decode_response("ok 1\n", ScalarType::Bool).unwrap(),
+            decode_response("ok true\n", ScalarType::Bool).unwrap(),
             Outcome::Ok(Value::Bool(true))
         );
         assert_eq!(
-            decode_response("ok 0\n", ScalarType::Bool).unwrap(),
+            decode_response("ok false\n", ScalarType::Bool).unwrap(),
             Outcome::Ok(Value::Bool(false))
         );
-        for line in [
-            "ok true\n",
-            "ok 1",
-            " ok 1\n",
-            "ok  1\n",
-            "ok 2\n",
-            "skip \n",
-        ] {
+        for line in ["ok 1\n", "ok true", "ok\n", "skip true\n"] {
             assert!(decode_response(line, ScalarType::Bool).is_err(), "{line:?}");
         }
+        let echo = || {
+            let mut command = Command::new("sh");
+            command.args(["-c", "while read -r x f; do echo \"ok $f\"; done"]);
+            command
+        };
+        let lines = [wire_args(&[Value::UInt(42), Value::Bool(true)])];
+        assert_eq!(
+            replay(
+                echo,
+                &lines,
+                ScalarType::Bool,
+                Duration::from_secs(5),
+                Runtime::Local
+            )
+            .unwrap(),
+            [Outcome::Ok(Value::Bool(true))]
+        );
+        assert!(
+            replay(
+                echo,
+                &["1 yes".into()],
+                ScalarType::Bool,
+                Duration::from_secs(5),
+                Runtime::Local
+            )
+            .is_err()
+        );
     }
 
     #[cfg(unix)]
