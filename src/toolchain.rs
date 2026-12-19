@@ -505,12 +505,23 @@ fn checked_tree(
     Ok(())
 }
 
-fn drain(stream: impl Read + Send + 'static) -> Receiver<io::Result<Vec<u8>>> {
+/// Most bytes kept from one output stream of a build or other command.
+const MAX_CAPTURED: u64 = 64 * 1024 * 1024;
+/// Most bytes kept from a replayed harness's stderr.
+const MAX_HARNESS_STDERR: u64 = 64 * 1024;
+
+// Keeps the first `limit` bytes and reads the rest to EOF without storing it.
+fn drain(stream: impl Read + Send + 'static, limit: u64) -> Receiver<io::Result<Vec<u8>>> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut output = Vec::new();
         let mut stream = stream;
-        let _ = sender.send(stream.read_to_end(&mut output).map(|_| output));
+        let result = (&mut stream)
+            .take(limit)
+            .read_to_end(&mut output)
+            .and_then(|_| io::copy(&mut stream, &mut io::sink()))
+            .map(|_| output);
+        let _ = sender.send(result);
     });
     receiver
 }
@@ -582,8 +593,8 @@ pub(crate) fn capture(
         });
     let deadline = Instant::now() + timeout;
     let mut child = spawn(command)?;
-    let stdout = drain(child.stdout.take().expect("piped stdout"));
-    let stderr = drain(child.stderr.take().expect("piped stderr"));
+    let stdout = drain(child.stdout.take().expect("piped stdout"), MAX_CAPTURED);
+    let stderr = drain(child.stderr.take().expect("piped stderr"), MAX_CAPTURED);
     let writer = input.map(|bytes| {
         let mut stdin = child.stdin.take().expect("piped stdin");
         let (sender, receiver) = mpsc::channel();
@@ -637,7 +648,10 @@ impl Harness {
         let mut child = spawn(&mut command)?;
         let input = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = drain(child.stderr.take().expect("piped stderr"));
+        let stderr = drain(
+            child.stderr.take().expect("piped stderr"),
+            MAX_HARNESS_STDERR,
+        );
         let (sender, lines) = mpsc::sync_channel(1);
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -911,6 +925,15 @@ done"#;
                 Outcome::Ok(Value::UInt(1)),
             ],
         );
+    }
+
+    #[test]
+    fn drain_keeps_only_the_first_bytes() {
+        let output = drain(io::repeat(b'x').take(10_000), 100)
+            .recv()
+            .unwrap()
+            .unwrap();
+        assert_eq!(output, vec![b'x'; 100]);
     }
 
     #[cfg(unix)]
