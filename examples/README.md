@@ -20,6 +20,13 @@ reject each one.
 - `table/lib.rt`: hard-codes all 256 pairs `record` writes for `max` (seed 0) and falls
   back to a wrong answer, so it matches the recording but not held-out inputs.
 - `bypass/main.rs`: a harness that computes `max` itself instead of calling `guard`.
+- `test-attribute/lib.rt`: puts the accepted clauses on a `#[test]` function (compiled out) and exposes
+  an uncontracted `max` through a `const` function pointer with the same name.
+- `zero-width/lib.rt`: hides `cfg` and a second `fn max` behind an invisible U+200E character.
+- `lifetime-string/lib.rt`: a lifetime followed by a string (`'r"\""`) that a naive lexer reads as
+  a raw string, hiding the real `max` from the scans.
+- `path-module/lib.rt`: pulls in a module from outside the port with `#[path = "..."]`.
+- `macro-alias/lib.rt`: renames a forbidden include macro with `use ... as` before calling it.
 
 ## Record an executable with `--lang cmd`
 
