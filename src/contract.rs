@@ -619,8 +619,55 @@ fn code_tokens(code: &str) -> Vec<&str> {
     tokens
 }
 
+/// Rust keywords that may precede `!` without starting a macro call, as in `if !(a)`.
+const KEYWORDS: &[&str] = &[
+    "as", "async", "await", "box", "break", "const", "continue", "crate", "dyn", "else", "enum",
+    "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+    "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true",
+    "type", "unsafe", "use", "where", "while", "yield",
+];
+
+/// Refuses code that can compile the contracted function out or define it out of sight:
+/// any `cfg` or `cfg_attr`, any macro definition, and any macro call that names `func`.
+fn check_no_hidden_definition(tokens: &[&str], func: &str, shown: &str) -> Result<()> {
+    for (index, &token) in tokens.iter().enumerate() {
+        ensure!(
+            !matches!(token, "cfg" | "cfg_attr"),
+            "{shown}: `{token}` is not allowed in the port; conditional code is neither checked nor proved"
+        );
+        ensure!(
+            !matches!(token, "macro_rules" | "macro"),
+            "{shown}: macro definitions are not allowed in the port"
+        );
+        let starts_call = token.bytes().all(is_ident_byte)
+            && !KEYWORDS.contains(&token)
+            && tokens.get(index + 1) == Some(&"!")
+            && matches!(tokens.get(index + 2), Some(&("(" | "[" | "{")));
+        if starts_call {
+            let mut depth = 0usize;
+            for &inner in &tokens[index + 2..] {
+                match inner {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => ensure!(
+                        inner != func,
+                        "{shown}: the macro call `{token}!` must not name `{func}`"
+                    ),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuses port sources unless `fn <func>` is defined exactly once across
-/// `rattle/port/src/**/*.rt` and no `use` item brings another `<func>` into scope.
+/// `rattle/port/src/**/*.rt`, no `use` item brings another `<func>` into scope, and no
+/// `cfg` or macro can hide or replace the definition.
 fn check_single_definition(dir: &Path, func: &str) -> Result<()> {
     let src_dir = dir.join(WORKSPACE_DIR).join(PORT_SRC_DIR);
     let mut files = Vec::new();
@@ -632,6 +679,7 @@ fn check_single_definition(dir: &Path, func: &str) -> Result<()> {
         let code = code_only(&source);
         let tokens = code_tokens(&code);
         let shown = path.strip_prefix(dir).unwrap_or(path).display();
+        check_no_hidden_definition(&tokens, func, &shown.to_string())?;
         for (index, pair) in tokens.windows(2).enumerate() {
             if pair == ["fn", func] {
                 definitions += 1;
@@ -1320,6 +1368,38 @@ mod tests {
             format!("{error:#}").contains("exactly one `fn max`"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn verify_frozen_refuses_cfg_and_macros_that_could_hide_the_port() {
+        let temp = proved_max();
+        let extra = temp.path().join(WORKSPACE_DIR).join("port/src/extra.rt");
+        fs::write(
+            &extra,
+            "fn helper(x: u8) -> bool { if !(x > 1) { x != 0 } else { false } }\n",
+        )
+        .unwrap();
+        verify_frozen(temp.path()).unwrap();
+        for (source, message) in [
+            ("#[ cfg(any()) ]\nfn helper() {}\n", "`cfg` is not allowed"),
+            ("#[cfg(\nany())]\nfn helper() {}\n", "`cfg` is not allowed"),
+            (
+                "#[cfg_attr(any(), allow(dead_code))]\nfn helper() {}\n",
+                "`cfg_attr` is not allowed",
+            ),
+            (
+                "macro_rules! define { ($n:ident) => { pub fn $n() {} }; }\n",
+                "macro definitions",
+            ),
+            ("fn helper() { wrap!(1, [max]); }\n", "must not name `max`"),
+        ] {
+            fs::write(&extra, source).unwrap();
+            let error = verify_frozen(temp.path()).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(message),
+                "{source}: {error:#}"
+            );
+        }
     }
 
     #[test]
