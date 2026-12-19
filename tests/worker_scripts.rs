@@ -490,3 +490,20 @@ fn an_earlier_compiler_counts_only_for_its_own_revision() {
     fs::write(home.join("bootstrap.compiler"), format!("{one}\n")).unwrap();
     assert!(!check("have_compiler", PINNED_REV));
 }
+
+#[test]
+fn the_service_does_not_hold_up_start_or_boot() {
+    let script = read("scripts/worker/bootstrap-rattle.sh");
+    let start = script.find("rattle-bootstrap.service << EOF\n").unwrap();
+    let unit = &script[start..];
+    let unit = &unit[..unit.find("\nEOF\n").unwrap()];
+    assert!(unit.contains("\nType=exec\n"), "{unit}");
+    for line in [
+        "Type=oneshot",
+        "TimeoutStartSec=infinity",
+        "ConditionPathExists",
+    ] {
+        assert!(!unit.contains(line), "{unit}");
+    }
+    assert!(script.contains("systemctl start --no-block rattle-bootstrap.service\n"));
+}

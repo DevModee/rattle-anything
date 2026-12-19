@@ -240,6 +240,8 @@ clone() {
     say "checked out Rattle $RATTLE_REV"
 }
 
+# The unit counts as started once the script runs, so neither `systemctl start` nor booting waits
+# hours for the bootstrap; bootstrap.DONE or bootstrap.FAILED says how it ended.
 start_service() {
     cat > /etc/systemd/system/rattle-bootstrap.service << EOF
 [Unit]
@@ -248,13 +250,12 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
-Type=oneshot
+Type=exec
 User=$RATTLE_USER
 EnvironmentFile=$ENV_FILE
 ExecStart=/usr/local/bin/bootstrap-rattle.sh
 StandardOutput=append:$home/bootstrap.log
 StandardError=append:$home/bootstrap.log
-TimeoutStartSec=infinity
 
 [Install]
 WantedBy=multi-user.target
