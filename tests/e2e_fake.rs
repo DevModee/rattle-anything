@@ -32,6 +32,10 @@ fn invoke(project: &Path, args: &[&str], expected: i32) -> String {
     );
     assert_eq!(output.status.code(), Some(expected), "{args:?}: {text}");
     assert!(!text.contains("verification: proved"), "{args:?}: {text}");
+    assert!(
+        !text.contains(r#""verification":"proved""#),
+        "{args:?}: {text}"
+    );
     text
 }
 
@@ -79,6 +83,10 @@ fn pipeline(name: &str) {
     let failures: Vec<_> = checks.iter().filter(|c| c["status"] == "fail").collect();
     assert_eq!(failures.len(), 1, "{plain}");
     assert_eq!(failures[0]["name"], "verdict", "{plain}");
+    assert_eq!(report["verification"], "simulated", "{plain}");
+    let contracts = fs::read_to_string(project.join("contracts.toml")).unwrap();
+    assert!(contracts.contains(r#"status = "accepted""#), "{contracts}");
+    assert!(!contracts.contains(r#"status = "proved""#), "{contracts}");
 }
 
 #[test]
@@ -128,6 +136,12 @@ fn notice_audit_rejects_unlisted_headers() {
     ] {
         fs::copy(root.join(file), temp.path().join(file)).unwrap();
     }
+    let unplanted = check_notices(temp.path());
+    assert!(
+        unplanted.status.success(),
+        "the unplanted copy must pass: {}",
+        String::from_utf8_lossy(&unplanted.stderr)
+    );
     let planted = temp.path().join("src/unlisted.rs");
     for header in [
         "// Adapted from an unlisted source\n",
@@ -138,8 +152,30 @@ fn notice_audit_rejects_unlisted_headers() {
         fs::write(&planted, header).unwrap();
         let result = check_notices(temp.path());
         assert!(!result.status.success(), "accepted {header:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("src/unlisted.rs"), "{header:?}: {stderr}");
     }
     fs::remove_file(&planted).unwrap();
+
+    // A notice row without a matching header fails as well.
+    let notices = temp.path().join("THIRD_PARTY_NOTICES.md");
+    let original_notices = fs::read_to_string(&notices).unwrap();
+    let row = "| `src/literals.rs` | rust-anything `src/gate.rs` |\n";
+    assert!(original_notices.contains(row));
+    fs::write(
+        &notices,
+        original_notices.replace(
+            row,
+            &format!("{row}| `src/ghost.rs` | rust-anything `src/ghost.rs` |\n"),
+        ),
+    )
+    .unwrap();
+    let result = check_notices(temp.path());
+    assert!(!result.status.success(), "accepted a row without a header");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("src/ghost.rs"), "{stderr}");
+    fs::write(&notices, original_notices).unwrap();
+
     let copied = temp.path().join("skills/rattle/SKILL.md");
     fs::create_dir_all(copied.parent().unwrap()).unwrap();
     fs::write(
