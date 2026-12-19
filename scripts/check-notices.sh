@@ -25,8 +25,11 @@ junk = {'.DS_Store'}
 allowed = {
     ('src/scaffold.rs', '            for marker in ["Anthropic", "SPDX", "Copyright", "Apache"] {'),
     ('skills/rattle-anything/SKILL.md', 'Unofficial; not affiliated with or endorsed by Anthropic. This skill drives the `rattle-anything` CLI. For writing Rattle itself, use Rattle\'s own skills: https://github.com/anthropics/rattle/tree/main/skills. Nothing is copied from them here.'),
+    ('scripts/worker/bootstrap-rattle.sh', 'RATTLE_REPO=${RATTLE_REPO:-https://github.com/anthropics/rattle.git}'),
+    ('scripts/worker/hetzner-cloud-init.yaml', '      RATTLE_REPO=https://github.com/anthropics/rattle.git'),
+    ('scripts/worker/hetzner-cloud-init.yaml', '      RATTLE_REPO=${RATTLE_REPO:-https://github.com/anthropics/rattle.git}'),
 }
-for folder in ('src', 'templates', 'examples', 'skills'):
+for folder in ('src', 'templates', 'examples', 'skills', 'scripts/worker'):
     for path in Path(folder).rglob('*'):
         if not path.is_file() or path.name in junk or '__pycache__' in path.parts:
             continue
