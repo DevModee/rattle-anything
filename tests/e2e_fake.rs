@@ -1,0 +1,140 @@
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use assert_cmd::cargo::cargo_bin_cmd;
+
+fn copy_tree(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let dest = destination.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &dest);
+        } else {
+            fs::copy(entry.path(), dest).unwrap();
+        }
+    }
+}
+
+fn invoke(project: &Path, args: &[&str], expected: i32) -> String {
+    let output = cargo_bin_cmd!("rattle-anything")
+        .arg("-C")
+        .arg(project)
+        .args(["--worker", "fake"])
+        .args(args)
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(expected), "{args:?}: {text}");
+    assert!(!text.contains("verification: proved"), "{args:?}: {text}");
+    text
+}
+
+fn pipeline(name: &str) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let file = format!("original/{name}.py");
+    invoke(
+        temp.path(),
+        &[
+            "init",
+            "project",
+            "--lang",
+            "python",
+            "--file",
+            &file,
+            "--fn",
+            name,
+            "--sig",
+            "(x: u8, y: u8) -> u8",
+        ],
+        0,
+    );
+    let example = root.join("examples").join(name);
+    copy_tree(&example.join("original"), &project.join("original"));
+    copy_tree(&example.join("rattle/port"), &project.join("rattle/port"));
+    for args in [
+        &["record", "--seed", "42"][..],
+        &["scaffold"],
+        &["compare"],
+        &["infer"],
+        &["accept", "--all"],
+    ] {
+        invoke(&project, args, 0);
+    }
+    let simulated = invoke(&project, &["gate", "--simulated"], 0);
+    assert!(
+        simulated.contains("SIMULATED — nothing was proved"),
+        "{simulated}"
+    );
+    let plain = invoke(&project, &["gate", "--json"], 1);
+    let report: serde_json::Value = serde_json::from_str(&plain).unwrap();
+    let checks = report["checks"].as_array().unwrap();
+    let failures: Vec<_> = checks.iter().filter(|c| c["status"] == "fail").collect();
+    assert_eq!(failures.len(), 1, "{plain}");
+    assert_eq!(failures[0]["name"], "verdict", "{plain}");
+}
+
+#[test]
+fn max_pipeline() {
+    pipeline("max");
+}
+
+#[test]
+fn div_pipeline() {
+    pipeline("div");
+}
+
+fn check_notices(root: &Path) -> Output {
+    Command::new("sh")
+        .arg(root.join("scripts/check-notices.sh"))
+        .current_dir(root)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn notice_audit_rejects_unlisted_headers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let clean = check_notices(root);
+    assert!(
+        clean.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let temp = tempfile::tempdir().unwrap();
+    for dir in [
+        "src",
+        "templates",
+        "examples",
+        "skills",
+        "LICENSES",
+        "scripts",
+    ] {
+        copy_tree(&root.join(dir), &temp.path().join(dir));
+    }
+    for file in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "README.md",
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+    ] {
+        fs::copy(root.join(file), temp.path().join(file)).unwrap();
+    }
+    let planted = temp.path().join("src/unlisted.rs");
+    for header in [
+        "// Adapted from an unlisted source\n",
+        "// SPDX-License-Identifier: Apache-2.0\n",
+    ] {
+        fs::write(&planted, header).unwrap();
+        let result = check_notices(temp.path());
+        assert!(!result.status.success(), "accepted {header:?}");
+    }
+}
