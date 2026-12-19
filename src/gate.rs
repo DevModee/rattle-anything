@@ -1,7 +1,1017 @@
-//! Stub: not implemented yet.
+//! The gate: every check in order, with separate behavior and verification statuses.
 
-use crate::cli::{GateArgs, Global, not_implemented};
+use std::fmt;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
-pub fn run(_g: &Global, _a: &GateArgs) -> anyhow::Result<i32> {
-    not_implemented("gate")
+use anyhow::{Context, Result};
+use serde::Serialize;
+use serde_json::json;
+
+use crate::cli::{EXIT_FAIL, EXIT_PASS, EXIT_USAGE, EXIT_WORKER, GateArgs, Global};
+use crate::compare;
+use crate::contract;
+use crate::literals::{self, Finding, FindingKind};
+use crate::manifest::{self, Manifest, WorkerKind};
+use crate::model::{
+    CASES_FILE, CONTRACTS_FILE, Case, ClauseStatus, ContractSet, OriginalOutcome, Outcome,
+    read_cases, wire_args,
+};
+use crate::report::{Behavior, NOT_PROVED, Report, Verification};
+use crate::scaffold::{self, WORKSPACE_DIR};
+use crate::toolchain::{self, BuildMode, BuildReport, Toolchain, WorkerUnavailable};
+use crate::{domain, drivers, record};
+
+/// Names of the gate's checks, in the order they run.
+pub const CHECKS: [&str; 6] = [
+    "recording",
+    "held-out",
+    "tables",
+    "sources",
+    "contracts",
+    "verdict",
+];
+
+/// Findings listed per failed check before the rest are counted.
+const SHOWN_FINDINGS: usize = 5;
+
+/// Result of one check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    /// The check passed.
+    Pass,
+    /// The check failed.
+    Fail,
+    /// The check does not apply, as `verdict` under `--simulated`.
+    Skip,
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Skip => "skip",
+        })
+    }
+}
+
+/// One named check with its status and evidence.
+#[derive(Debug, Clone, Serialize)]
+pub struct Check {
+    /// One of [`CHECKS`].
+    pub name: &'static str,
+    /// Pass, fail or skip.
+    pub status: Status,
+    /// What was checked, or why it failed.
+    pub detail: String,
+}
+
+impl Check {
+    fn pass(name: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            name,
+            status: Status::Pass,
+            detail: detail.into(),
+        }
+    }
+
+    fn fail(name: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            name,
+            status: Status::Fail,
+            detail: detail.into(),
+        }
+    }
+
+    fn passed(&self) -> bool {
+        self.status == Status::Pass
+    }
+}
+
+/// Every check in order plus the two statuses.
+#[derive(Debug, Clone)]
+pub struct GateReport {
+    /// The checks in [`CHECKS`] order.
+    pub checks: Vec<Check>,
+    /// Behavior and verification statuses.
+    pub report: Report,
+}
+
+impl GateReport {
+    /// Names of the failed checks, in order.
+    pub fn failed(&self) -> Vec<&'static str> {
+        self.checks
+            .iter()
+            .filter(|check| check.status == Status::Fail)
+            .map(|check| check.name)
+            .collect()
+    }
+
+    /// Exit code: 0 when no check failed, else 1.
+    pub fn exit_code(&self) -> i32 {
+        if self.failed().is_empty() {
+            EXIT_PASS
+        } else {
+            EXIT_FAIL
+        }
+    }
+
+    /// Writes every check and the report, as text or one JSON object.
+    pub fn write(&self, mut writer: impl Write, json: bool) -> Result<()> {
+        if json {
+            let mut bytes = Vec::new();
+            self.report.write(&mut bytes, true)?;
+            let mut data: serde_json::Value = serde_json::from_slice(&bytes)?;
+            data["checks"] = json!(self.checks);
+            writeln!(writer, "{data}")?;
+        } else {
+            for check in &self.checks {
+                let mut lines = check.detail.lines();
+                let first = lines.next().unwrap_or_default();
+                writeln!(writer, "{:<9} {}  {first}", check.name, check.status)?;
+                for line in lines {
+                    writeln!(writer, "                {line}")?;
+                }
+            }
+            self.report.write(&mut writer, false)?;
+        }
+        Ok(())
+    }
+}
+
+/// Implements the `gate` subcommand.
+pub fn run(global: &Global, args: &GateArgs) -> Result<i32> {
+    run_to(global, args, &mut io::stdout().lock())
+}
+
+fn run_to(global: &Global, args: &GateArgs, output: &mut impl Write) -> Result<i32> {
+    let dir = global.dir.as_deref().unwrap_or_else(|| Path::new("."));
+    let setup = (|| {
+        Manifest::load(dir)?;
+        let worker = manifest::load_worker(dir, global.worker.as_deref())?;
+        let toolchain = toolchain::for_worker(&worker.config)?;
+        anyhow::Ok((worker.config.kind, toolchain))
+    })();
+    let (kind, toolchain) = match setup {
+        Ok(found) => found,
+        Err(error) => return write_error(output, global.json, EXIT_USAGE, &error),
+    };
+    match gate_with(dir, args, kind, &*toolchain) {
+        Ok(report) => {
+            report.write(&mut *output, global.json)?;
+            Ok(report.exit_code())
+        }
+        Err(error) if is_worker_unavailable(&error) => {
+            write_error(output, global.json, EXIT_WORKER, &error)
+        }
+        Err(error) => write_error(output, global.json, EXIT_USAGE, &error),
+    }
+}
+
+fn write_error(
+    output: &mut impl Write,
+    json: bool,
+    code: i32,
+    error: &anyhow::Error,
+) -> Result<i32> {
+    if json {
+        writeln!(
+            output,
+            "{}",
+            json!({ "error": format!("{error:#}"), "honesty": [NOT_PROVED] })
+        )?;
+    } else {
+        eprintln!("error: {error:#}");
+        writeln!(output, "{NOT_PROVED}")?;
+    }
+    Ok(code)
+}
+
+fn is_worker_unavailable(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<WorkerUnavailable>())
+}
+
+/// Runs every check against `toolchain` and returns the report.
+///
+/// Only a lost or unavailable worker is an error; every other problem fails its check.
+/// Nothing is written to the project: a simulated gate never records a proved status.
+pub fn gate_with(
+    dir: &Path,
+    args: &GateArgs,
+    worker: WorkerKind,
+    toolchain: &dyn Toolchain,
+) -> Result<GateReport> {
+    let manifest = Manifest::load(dir)?;
+    let cases = read_cases(&dir.join(CASES_FILE)).and_then(|cases| {
+        for (index, case) in cases.iter().enumerate() {
+            case.validate(&manifest.func, &manifest.sig)
+                .with_context(|| format!("{CASES_FILE}:{}: invalid case", index + 1))?;
+        }
+        Ok(cases)
+    });
+    let inventory = Inventory::read(&dir.join(WORKSPACE_DIR));
+    let original = fs::read(manifest.original_path(dir))
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    let findings = match &inventory {
+        Ok(inventory) => literals::scan(
+            &inventory.port_sources,
+            cases.as_deref().unwrap_or_default(),
+            &original,
+            CASES_FILE,
+        ),
+        Err(_) => Vec::new(),
+    };
+
+    let mode = if args.simulated {
+        BuildMode::Unproved
+    } else {
+        BuildMode::Proved
+    };
+    let recording = check_recording(dir, &manifest);
+    let (held_out, build) = check_held_out(dir, &manifest, &cases, args, mode, toolchain)?;
+    let tables = check_tables(&cases, &inventory, &findings);
+    let sources = check_sources(dir, &manifest, &inventory, &findings);
+    let contracts = check_contracts(dir);
+    let verdict = check_verdict(args.simulated, worker, &build, contracts.passed());
+
+    let behavior = if [&recording, &held_out, &tables, &sources]
+        .iter()
+        .all(|check| check.passed())
+    {
+        Behavior::Pass
+    } else {
+        Behavior::Fail
+    };
+    let verification = if args.simulated || worker == WorkerKind::Fake {
+        Verification::Simulated
+    } else if verdict.passed() {
+        Verification::Proved
+    } else {
+        Verification::Failed
+    };
+    let mut report = Report::new(behavior, verification);
+    report.checked = build.report.as_ref().and_then(|build| build.checked);
+    Ok(GateReport {
+        checks: vec![recording, held_out, tables, sources, contracts, verdict],
+        report,
+    })
+}
+
+fn check_recording(dir: &Path, manifest: &Manifest) -> Check {
+    const NAME: &str = "recording";
+    match record::check_lock(dir, manifest) {
+        Ok(stale) if stale.is_empty() => Check::pass(
+            NAME,
+            "lock matches cases, original, signature, driver and seed",
+        ),
+        Ok(stale) => Check::fail(
+            NAME,
+            format!(
+                "stale recording: {} changed; rerun `rattle-anything record`",
+                stale.join(", ")
+            ),
+        ),
+        Err(error) => Check::fail(NAME, format!("{error:#}")),
+    }
+}
+
+/// The harness build used by the replay, and whether its binary answered every input.
+#[derive(Default)]
+struct Build {
+    report: Option<BuildReport>,
+    replayed: bool,
+}
+
+fn check_held_out(
+    dir: &Path,
+    manifest: &Manifest,
+    cases: &Result<Vec<Case>>,
+    args: &GateArgs,
+    mode: BuildMode,
+    toolchain: &dyn Toolchain,
+) -> Result<(Check, Build)> {
+    const NAME: &str = "held-out";
+    let mut build = Build::default();
+    let cases = match cases {
+        Ok(cases) => cases,
+        Err(error) => {
+            return Ok((
+                Check::fail(NAME, format!("cannot read the recording: {error:#}")),
+                build,
+            ));
+        }
+    };
+    let sig = &manifest.sig;
+    let limit = args
+        .held_out
+        .map(|count| usize::try_from(count).unwrap_or(usize::MAX));
+    let seed = args.held_out_seed.unwrap_or(domain::DEFAULT_SEED);
+    let unseen = domain::held_out(sig, cases, limit, seed);
+    let scope = match domain::domain_size(sig) {
+        Some(size) if size == (cases.len() + unseen.len()) as u128 => {
+            "every input in the domain".to_owned()
+        }
+        _ => format!("seed {seed}, boundaries and ±1"),
+    };
+    // Recorded inputs are evaluated again so a matching port is checked on the whole sample.
+    let inputs: Vec<_> = cases
+        .iter()
+        .map(|case| case.args.clone())
+        .chain(unseen)
+        .collect();
+    let expected = match drivers::evaluate(dir, manifest, &inputs) {
+        Ok(expected) => expected,
+        Err(error) => {
+            return Ok((
+                Check::fail(NAME, format!("the original failed: {error:#}")),
+                build,
+            ));
+        }
+    };
+
+    let fail = |stage: &str, error: anyhow::Error| -> Result<Check> {
+        if is_worker_unavailable(&error) {
+            Err(error)
+        } else {
+            Ok(Check::fail(NAME, format!("{stage}: {error:#}")))
+        }
+    };
+    let mut staged = match toolchain.stage(&dir.join(WORKSPACE_DIR)) {
+        Ok(staged) => staged,
+        Err(error) => return Ok((fail("staging the workspace", error)?, build)),
+    };
+    let report = match staged.build(mode) {
+        Ok(report) => report,
+        Err(error) => return Ok((fail("building the harness", error)?, build)),
+    };
+    let success = report.success;
+    let log = report.log.trim_end().to_owned();
+    build.report = Some(report);
+    if !success {
+        return Ok((
+            Check::fail(NAME, format!("harness build failed\n{log}")),
+            build,
+        ));
+    }
+    let results = match compare::replay(&*staged, sig, &expected) {
+        Ok(results) => results,
+        Err(error) => return Ok((fail("replaying inputs", error)?, build)),
+    };
+    build.replayed = true;
+
+    let (recorded, held_out) = results.split_at(cases.len());
+    let matched = |part: &[compare::CaseReplay<'_>]| part.iter().filter(|r| r.matches()).count();
+    let mut detail = format!(
+        "{}/{} recorded and {}/{} held-out inputs match the original ({scope})",
+        matched(recorded),
+        recorded.len(),
+        matched(held_out),
+        held_out.len(),
+    );
+    let Some(mismatch) = results.iter().find(|result| !result.matches()) else {
+        return Ok((Check::pass(NAME, detail), build));
+    };
+    let case = mismatch.case;
+    let original = match &case.outcome {
+        OriginalOutcome::Ok(value) => format!("ok {value}"),
+        OriginalOutcome::Error(error) => format!("error {error:?}"),
+    };
+    let port = match mismatch.port {
+        Outcome::Ok(value) => format!("ok {value}"),
+        Outcome::Skip => "skip".into(),
+        Outcome::Abort => "abort".into(),
+        Outcome::Overflow => "overflow".into(),
+        Outcome::Timeout => "timeout".into(),
+    };
+    detail.push_str(&format!(
+        "\nfirst mismatch: {}({}): original {original}, port {port}",
+        case.func,
+        wire_args(&case.args)
+    ));
+    Ok((Check::fail(NAME, detail), build))
+}
+
+fn check_tables(
+    cases: &Result<Vec<Case>>,
+    inventory: &Result<Inventory>,
+    findings: &[Finding],
+) -> Check {
+    const NAME: &str = "tables";
+    if let Err(error) = cases {
+        return Check::fail(NAME, format!("cannot read the recording: {error:#}"));
+    }
+    let inventory = match inventory {
+        Ok(inventory) => inventory,
+        Err(error) => return Check::fail(NAME, format!("{error:#}")),
+    };
+    let tables: Vec<_> = findings
+        .iter()
+        .filter(|finding| finding.kind == FindingKind::Table)
+        .collect();
+    if tables.is_empty() {
+        return Check::pass(
+            NAME,
+            format!(
+                "no recorded answers spelled out in {} port source(s)",
+                inventory.port_sources.len()
+            ),
+        );
+    }
+    // A table fails even when held-out inputs cover the whole domain.
+    Check::fail(
+        NAME,
+        listed(
+            "the port spells out recorded answers",
+            tables.iter().map(|finding| describe(finding)),
+        ),
+    )
+}
+
+fn check_sources(
+    dir: &Path,
+    manifest: &Manifest,
+    inventory: &Result<Inventory>,
+    findings: &[Finding],
+) -> Check {
+    const NAME: &str = "sources";
+    let inventory = match inventory {
+        Ok(inventory) => inventory,
+        Err(error) => return Check::fail(NAME, format!("{error:#}")),
+    };
+    let contracts = if dir.join(CONTRACTS_FILE).exists() {
+        match ContractSet::load(dir) {
+            Ok(contracts) => contracts,
+            Err(error) => return Check::fail(NAME, format!("{error:#}")),
+        }
+    } else {
+        ContractSet::default()
+    };
+    let mut generated = match scaffold::render(&manifest.func, &manifest.sig, &contracts) {
+        Ok(files) => files,
+        Err(error) => return Check::fail(NAME, format!("rendering the scaffold: {error:#}")),
+    };
+    generated.retain(|path, _| !scaffold::is_user_owned(path));
+
+    let mut problems = inventory.problems.clone();
+    for (path, bytes) in &inventory.others {
+        match generated.get(path) {
+            Some(expected) if expected.as_bytes() == bytes.as_slice() => {}
+            Some(_) => problems.push(format!(
+                "{WORKSPACE_DIR}/{path}: differs from `rattle-anything scaffold` output"
+            )),
+            None => problems.push(format!("{WORKSPACE_DIR}/{path}: stray file")),
+        }
+    }
+    for path in generated.keys() {
+        if !inventory.others.iter().any(|(other, _)| other == path) {
+            problems.push(format!("{WORKSPACE_DIR}/{path}: missing"));
+        }
+    }
+    problems.extend(
+        findings
+            .iter()
+            .filter(|finding| finding.kind == FindingKind::Forbidden)
+            .map(|finding| format!("{} (forbidden in the port)", describe(finding))),
+    );
+    if problems.is_empty() {
+        Check::pass(
+            NAME,
+            format!(
+                "{} generated file(s) equal scaffold output; {} port file(s) are yours",
+                generated.len(),
+                inventory.user_files
+            ),
+        )
+    } else {
+        Check::fail(
+            NAME,
+            listed("the workspace differs from scaffold", problems.into_iter()),
+        )
+    }
+}
+
+fn check_contracts(dir: &Path) -> Check {
+    const NAME: &str = "contracts";
+    match contract::verify_frozen(dir).and_then(|()| ContractSet::load(dir)) {
+        Ok(contracts) => {
+            let installed = contracts
+                .clauses
+                .iter()
+                .filter(|clause| clause.status() != ClauseStatus::Candidate)
+                .count();
+            Check::pass(
+                NAME,
+                format!("{installed} accepted clause(s) installed verbatim; hashes match"),
+            )
+        }
+        Err(error) => Check::fail(NAME, format!("{error:#}")),
+    }
+}
+
+fn check_verdict(simulated: bool, worker: WorkerKind, build: &Build, contracts: bool) -> Check {
+    const NAME: &str = "verdict";
+    if simulated {
+        return Check {
+            name: NAME,
+            status: Status::Skip,
+            detail: "--simulated checks behavior only; no verdict".into(),
+        };
+    }
+    let failure = if worker == WorkerKind::Fake {
+        Some("the fake toolchain cannot prove anything; use a real worker".to_owned())
+    } else {
+        match &build.report {
+            None => Some("no harness was built".to_owned()),
+            Some(report) if !report.success => Some("the proved build failed".to_owned()),
+            Some(report) if !report.real_proved => {
+                Some("the build was not a full proved build of //harness:harness".to_owned())
+            }
+            Some(_) if !build.replayed => Some("the proved binary was not replayed".to_owned()),
+            Some(_) if !contracts => Some("the proved contracts are not frozen".to_owned()),
+            Some(_) => None,
+        }
+    };
+    match failure {
+        Some(reason) => Check::fail(NAME, reason),
+        None => {
+            let id = build
+                .report
+                .as_ref()
+                .map(|report| report.build_id.as_str())
+                .unwrap_or_default();
+            Check::pass(
+                NAME,
+                format!("proved build {id} is the binary that was replayed"),
+            )
+        }
+    }
+}
+
+fn describe(finding: &Finding) -> String {
+    format!(
+        "{}:{}: {}",
+        finding.file.display(),
+        finding.line,
+        finding.evidence
+    )
+}
+
+fn listed(heading: &str, items: impl Iterator<Item = String>) -> String {
+    let items: Vec<_> = items.collect();
+    let mut text = heading.to_owned();
+    for item in items.iter().take(SHOWN_FINDINGS) {
+        text.push('\n');
+        text.push_str(item);
+    }
+    if items.len() > SHOWN_FINDINGS {
+        text.push_str(&format!("\nand {} more", items.len() - SHOWN_FINDINGS));
+    }
+    text
+}
+
+/// Every file under `rattle/`, split into the user's port files and everything else.
+struct Inventory {
+    /// `port/src/**/*.rt`, keyed by project-relative path, for the literal scan.
+    port_sources: Vec<(PathBuf, String)>,
+    /// Count of files matching the user-owned port globs.
+    user_files: usize,
+    /// Workspace-relative path and bytes of every file outside the user-owned globs.
+    others: Vec<(String, Vec<u8>)>,
+    /// Entries that fail regardless of content.
+    problems: Vec<String>,
+}
+
+impl Inventory {
+    fn read(workspace: &Path) -> Result<Self> {
+        let metadata = fs::symlink_metadata(workspace).with_context(|| {
+            format!(
+                "{} not found; run `rattle-anything scaffold`",
+                workspace.display()
+            )
+        })?;
+        anyhow::ensure!(
+            metadata.is_dir(),
+            "{} is not a directory",
+            workspace.display()
+        );
+        let mut inventory = Self {
+            port_sources: Vec::new(),
+            user_files: 0,
+            others: Vec::new(),
+            problems: Vec::new(),
+        };
+        inventory.walk(workspace, "")?;
+        Ok(inventory)
+    }
+
+    fn walk(&mut self, directory: &Path, prefix: &str) -> Result<()> {
+        let mut entries = fs::read_dir(directory)
+            .with_context(|| format!("reading {}", directory.display()))?
+            .collect::<io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                self.problems.push(format!(
+                    "{WORKSPACE_DIR}/{prefix}{}: name is not UTF-8",
+                    name.to_string_lossy()
+                ));
+                continue;
+            };
+            let relative = format!("{prefix}{name}");
+            let shown = format!("{WORKSPACE_DIR}/{relative}");
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                if name == "lemmas" {
+                    self.problems
+                        .push(format!("{shown}/: lemmas directories are not allowed"));
+                }
+                self.walk(&entry.path(), &format!("{relative}/"))?;
+            } else if !kind.is_file() {
+                self.problems.push(format!("{shown}: not a regular file"));
+            } else if name.ends_with(".verdict.axioms") {
+                self.problems
+                    .push(format!("{shown}: axioms files are not allowed"));
+            } else if is_user_glob(&relative) {
+                self.user_files += 1;
+                if relative.starts_with("port/src/") {
+                    let bytes = fs::read(entry.path())?;
+                    self.port_sources.push((
+                        PathBuf::from(&shown),
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                    ));
+                }
+            } else {
+                self.others.push((relative, fs::read(entry.path())?));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The user's port globs: `port/src/**/*.rt`, `port/specs/**/*.antt`, `port/proofs/**/*.antt`.
+fn is_user_glob(path: &str) -> bool {
+    (path.starts_with("port/src/") && path.ends_with(".rt"))
+        || ((path.starts_with("port/specs/") || path.starts_with("port/proofs/"))
+            && path.ends_with(".antt"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::manifest::{Checked, WorkerConfig};
+    use crate::model::{ScalarType, Value};
+    use crate::report::SIMULATED;
+    use crate::selftest::{self, Project, port_lib};
+    use crate::toolchain::fake::Fake;
+    use crate::toolchain::{PortOutcome, Staged};
+
+    fn fake() -> Fake {
+        Fake::new(&WorkerConfig::new(WorkerKind::Fake)).unwrap()
+    }
+
+    fn args(simulated: bool, held_out: Option<u64>) -> GateArgs {
+        GateArgs {
+            simulated,
+            held_out,
+            held_out_seed: None,
+        }
+    }
+
+    fn gate(dir: &Path, args: &GateArgs) -> GateReport {
+        gate_with(dir, args, WorkerKind::Fake, &fake()).unwrap()
+    }
+
+    fn check<'a>(report: &'a GateReport, name: &str) -> &'a Check {
+        report
+            .checks
+            .iter()
+            .find(|check| check.name == name)
+            .unwrap()
+    }
+
+    fn text(report: &GateReport) -> String {
+        let mut bytes = Vec::new();
+        report.write(&mut bytes, false).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// A recorded, scaffolded, inferred and accepted honest `max` project.
+    fn accepted() -> Project {
+        let project = Project::max().unwrap();
+        project.accept().unwrap();
+        project
+    }
+
+    #[test]
+    fn honest_port_passes_simulated_gate_on_every_input() {
+        let project = accepted();
+        let report = gate(project.path(), &args(true, None));
+        assert!(report.failed().is_empty(), "{}", text(&report));
+        assert_eq!(report.exit_code(), EXIT_PASS);
+        assert_eq!(
+            report.checks.iter().map(|c| c.name).collect::<Vec<_>>(),
+            CHECKS
+        );
+        assert_eq!(check(&report, "verdict").status, Status::Skip);
+        assert!(
+            check(&report, "held-out")
+                .detail
+                .starts_with("256/256 recorded and 65280/65280 held-out inputs match")
+        );
+        let output = text(&report);
+        assert!(output.contains("behavior: pass\nverification: simulated\n"));
+        assert!(output.ends_with(&format!("{SIMULATED}\n{NOT_PROVED}\n")));
+        // Nothing is written: a simulated gate never records a proved status.
+        let contracts = ContractSet::load(project.path()).unwrap();
+        assert!(
+            contracts
+                .clauses
+                .iter()
+                .all(|clause| clause.status() != ClauseStatus::Proved)
+        );
+    }
+
+    #[test]
+    fn plain_gate_on_the_fake_fails_only_at_verdict() {
+        let project = accepted();
+        let report = gate(project.path(), &args(false, Some(64)));
+        assert_eq!(report.failed(), ["verdict"], "{}", text(&report));
+        assert_eq!(report.exit_code(), EXIT_FAIL);
+        assert_eq!(report.report.behavior, Behavior::Pass);
+        assert_eq!(report.report.verification, Verification::Simulated);
+        let output = text(&report);
+        assert!(output.contains(SIMULATED) && output.contains(NOT_PROVED));
+    }
+
+    #[test]
+    fn cli_gate_exits_one_at_verdict_and_prints_json() {
+        let project = accepted();
+        let global = Global {
+            dir: Some(project.path().to_owned()),
+            worker: Some("fake".into()),
+            json: true,
+        };
+        let mut bytes = Vec::new();
+        let code = run_to(&global, &args(false, Some(16)), &mut bytes).unwrap();
+        assert_eq!(code, EXIT_FAIL);
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["behavior"], "pass");
+        assert_eq!(data["verification"], "simulated");
+        assert_eq!(data["honesty"], json!([SIMULATED, NOT_PROVED]));
+        let statuses: Vec<_> = data["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|check| (check["name"].clone(), check["status"].clone()))
+            .collect();
+        assert_eq!(statuses.len(), 6);
+        assert_eq!(statuses[5], (json!("verdict"), json!("fail")));
+        assert!(statuses[..5].iter().all(|(_, status)| status == "pass"));
+    }
+
+    #[test]
+    fn missing_project_is_a_usage_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let global = Global {
+            dir: Some(temp.path().to_owned()),
+            worker: Some("fake".into()),
+            json: false,
+        };
+        let mut bytes = Vec::new();
+        assert_eq!(
+            run_to(&global, &args(true, None), &mut bytes).unwrap(),
+            EXIT_USAGE
+        );
+        assert_eq!(String::from_utf8(bytes).unwrap(), format!("{NOT_PROVED}\n"));
+    }
+
+    struct Mock {
+        proved: bool,
+        replay_fails: bool,
+        built: Cell<usize>,
+    }
+
+    struct MockStage {
+        proved: bool,
+        replay_fails: bool,
+        mode: Option<BuildMode>,
+    }
+
+    impl Toolchain for Mock {
+        fn stage(&self, _workspace: &Path) -> Result<Box<dyn Staged>> {
+            self.built.set(self.built.get() + 1);
+            Ok(Box::new(MockStage {
+                proved: self.proved,
+                replay_fails: self.replay_fails,
+                mode: None,
+            }))
+        }
+    }
+
+    impl Staged for MockStage {
+        fn build(&mut self, mode: BuildMode) -> Result<BuildReport> {
+            let real_proved = self.proved && mode == BuildMode::Proved;
+            self.mode = Some(mode);
+            Ok(BuildReport {
+                success: true,
+                log: String::new(),
+                open_goals: String::new(),
+                real_proved,
+                build_id: "stage-1".into(),
+                checked: Some(Checked::Off),
+            })
+        }
+
+        fn run_cases(&self, lines: &[String], result: ScalarType) -> Result<Vec<PortOutcome>> {
+            assert_eq!(result, ScalarType::U8);
+            anyhow::ensure!(!self.replay_fails, "harness response garbled");
+            Ok(lines
+                .iter()
+                .map(|line| {
+                    let max = line
+                        .split(' ')
+                        .map(|word| word.parse::<u64>().unwrap())
+                        .max()
+                        .unwrap();
+                    PortOutcome::Ok(Value::UInt(max))
+                })
+                .collect())
+        }
+    }
+
+    fn mock(proved: bool, replay_fails: bool) -> Mock {
+        Mock {
+            proved,
+            replay_fails,
+            built: Cell::new(0),
+        }
+    }
+
+    #[test]
+    fn verdict_needs_a_real_proved_build_whose_binary_is_replayed() {
+        let project = accepted();
+        let plain = args(false, Some(32));
+
+        let toolchain = mock(true, false);
+        let report = gate_with(project.path(), &plain, WorkerKind::Local, &toolchain).unwrap();
+        assert!(report.failed().is_empty(), "{}", text(&report));
+        assert_eq!(toolchain.built.get(), 1);
+        assert_eq!(report.report.verification, Verification::Proved);
+        assert_eq!(report.report.checked, Some(Checked::Off));
+        let output = text(&report);
+        assert!(output.contains("verification: proved\nchecked: off\n"));
+        assert!(output.ends_with(&format!("{NOT_PROVED}\n")));
+        assert!(!output.contains(SIMULATED));
+
+        let report = gate_with(
+            project.path(),
+            &plain,
+            WorkerKind::Local,
+            &mock(false, false),
+        )
+        .unwrap();
+        assert_eq!(report.failed(), ["verdict"]);
+        assert!(
+            check(&report, "verdict")
+                .detail
+                .contains("not a full proved build")
+        );
+        assert_eq!(report.report.verification, Verification::Failed);
+
+        let report =
+            gate_with(project.path(), &plain, WorkerKind::Local, &mock(true, true)).unwrap();
+        assert_eq!(report.failed(), ["held-out", "verdict"]);
+        assert!(check(&report, "verdict").detail.contains("not replayed"));
+
+        // A simulated gate on a real worker builds the fast harness and gives no verdict.
+        let report = gate_with(
+            project.path(),
+            &args(true, Some(32)),
+            WorkerKind::Local,
+            &mock(true, false),
+        )
+        .unwrap();
+        assert!(report.failed().is_empty());
+        assert_eq!(report.report.verification, Verification::Simulated);
+        assert_eq!(check(&report, "verdict").status, Status::Skip);
+    }
+
+    #[test]
+    fn verdict_fails_when_contracts_are_not_frozen() {
+        let project = Project::max().unwrap();
+        let report = gate_with(
+            project.path(),
+            &args(false, Some(8)),
+            WorkerKind::Local,
+            &mock(true, false),
+        )
+        .unwrap();
+        assert_eq!(report.failed(), ["contracts", "verdict"]);
+        assert!(check(&report, "verdict").detail.contains("not frozen"));
+    }
+
+    #[test]
+    fn held_out_flags_limit_and_seed_the_sample() {
+        let project = accepted();
+        let mut limited = args(true, Some(10));
+        limited.held_out_seed = Some(7);
+        let report = gate(project.path(), &limited);
+        let detail = &check(&report, "held-out").detail;
+        assert!(
+            detail.starts_with("256/256 recorded and 10/10 held-out inputs match"),
+            "{detail}"
+        );
+        assert!(detail.contains("seed 7"), "{detail}");
+    }
+
+    #[test]
+    fn wrong_port_fails_held_out_with_the_first_mismatch() {
+        let project = Project::max().unwrap();
+        project.write(&port_lib(), selftest::WRONG).unwrap();
+        project.accept().unwrap();
+        let report = gate(project.path(), &args(true, Some(64)));
+        assert_eq!(report.failed(), ["held-out"], "{}", text(&report));
+        assert!(
+            check(&report, "held-out")
+                .detail
+                .contains("first mismatch: max(")
+        );
+        assert_eq!(report.report.behavior, Behavior::Fail);
+    }
+
+    #[test]
+    fn port_may_not_name_the_recording_or_use_forbidden_tokens() {
+        let project = accepted();
+        let port = project.read(&port_lib()).unwrap();
+        for (extra, evidence) in [
+            ("const R: &str = \"cases.jsonl\";\n", "cases.jsonl"),
+            ("const R: &str = include_str!(\"x\");\n", "include_str!"),
+            ("unsafe fn f() {}\n", "unsafe"),
+            ("extern \"C\" { fn g(); }\n", "extern"),
+        ] {
+            project
+                .write(&port_lib(), &format!("{port}{extra}"))
+                .unwrap();
+            let manifest = Manifest::load(project.path()).unwrap();
+            let inventory = Inventory::read(&project.path().join(WORKSPACE_DIR));
+            let findings = literals::scan(
+                &inventory.as_ref().unwrap().port_sources,
+                &[],
+                "",
+                CASES_FILE,
+            );
+            let check = check_sources(project.path(), &manifest, &inventory, &findings);
+            assert_eq!(check.status, Status::Fail, "{extra}");
+            assert!(
+                check
+                    .detail
+                    .contains(&format!(": {evidence} (forbidden in the port)")),
+                "{}",
+                check.detail
+            );
+        }
+    }
+
+    #[test]
+    fn user_globs_and_stray_files() {
+        assert!(is_user_glob("port/src/lib.rt"));
+        assert!(is_user_glob("port/src/a/b.rt"));
+        assert!(is_user_glob("port/specs/Max.antt"));
+        assert!(is_user_glob("port/proofs/Lib.antt"));
+        assert!(!is_user_glob("port/src/x.rs"));
+        assert!(!is_user_glob("port/specs/notes.txt"));
+        assert!(!is_user_glob("port/BUILD.bazel"));
+        assert!(!is_user_glob("harness/src/main.rs"));
+
+        let project = accepted();
+        project
+            .write("rattle/port/specs/Max.antt", "-- spec\n")
+            .unwrap();
+        project
+            .write("rattle/port/proofs/lemmas/L.antt", "-- lemma\n")
+            .unwrap();
+        project
+            .write("rattle/guard/src/extra.rt", "pub fn e() {}\n")
+            .unwrap();
+        fs::remove_file(project.path().join("rattle/.bazelversion")).unwrap();
+        let manifest = Manifest::load(project.path()).unwrap();
+        let inventory = Inventory::read(&project.path().join(WORKSPACE_DIR));
+        let check = check_sources(project.path(), &manifest, &inventory, &[]);
+        assert_eq!(check.status, Status::Fail);
+        for problem in [
+            "rattle/port/proofs/lemmas/: lemmas directories are not allowed",
+            "rattle/guard/src/extra.rt: stray file",
+            "rattle/.bazelversion: missing",
+        ] {
+            assert!(check.detail.contains(problem), "{}", check.detail);
+        }
+        assert!(!check.detail.contains("Max.antt"), "{}", check.detail);
+    }
 }
