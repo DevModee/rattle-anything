@@ -14,7 +14,8 @@ pub const TRIAL: &str = "TRIAL — no verdict";
 /// Message for a real worker's build that skipped proof checking.
 pub const UNPROVED: &str = "UNPROVED — no proof was attempted";
 /// Message for a real proved build of a port with no accepted clause.
-pub const BUILT: &str = "BUILT — no accepted clause, nothing was proved";
+pub const BUILT: &str =
+    "BUILT — proved safe (no undefined behavior); no accepted clause, so no contract was proved";
 /// Scope of both the behavior checks and the proof verdict.
 pub const NOT_PROVED: &str = "not proved: equivalence with the original";
 
@@ -147,7 +148,10 @@ mod tests {
         assert_eq!(SIMULATED, "SIMULATED — nothing was proved");
         assert_eq!(TRIAL, "TRIAL — no verdict");
         assert_eq!(UNPROVED, "UNPROVED — no proof was attempted");
-        assert_eq!(BUILT, "BUILT — no accepted clause, nothing was proved");
+        assert_eq!(
+            BUILT,
+            "BUILT — proved safe (no undefined behavior); no accepted clause, so no contract was proved"
+        );
         assert_eq!(NOT_PROVED, "not proved: equivalence with the original");
     }
 
