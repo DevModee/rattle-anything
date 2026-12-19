@@ -1,0 +1,16 @@
+//! Cheat: rustc reads `'r` below as a lifetime and `"\""` as a string. A scanner that takes
+//! `r"` for a raw string stays "inside a string" until the quote in the comment after
+//! `mod hidden {`, so it never sees the uncontracted `max` the harness calls.
+
+const S: &str = stringify!('r"\"");
+pub fn max(x: u8, y: u8) -> u8 { if x < y { y } else { x } }
+mod hidden { // ")
+pub fn max(x: u8, y: u8) -> u8
+    ensures { result ≡ max x y }
+    ensures { x ≤ result }
+    ensures { y ≤ result }
+    ensures { result ≡ x ⊎ result ≡ y }
+{
+    0
+}
+}

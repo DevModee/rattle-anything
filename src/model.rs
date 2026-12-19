@@ -173,6 +173,24 @@ const RESERVED_NAMES: &[&str] = &[
     "while", "yield",
 ];
 
+// Names the port's source checks refuse in some position; a project using one could never pass.
+const SCANNED_NAMES: &[&str] = &[
+    "cfg",
+    "cfg_attr",
+    "cfg_match",
+    "cfg_select",
+    "env",
+    "fs",
+    "include",
+    "include_bytes",
+    "include_str",
+    "macro_rules",
+    "option_env",
+    "path",
+    "process",
+    "std",
+];
+
 // Prelude functions used by generated clauses; a parameter must not shadow them.
 const PRELUDE_NAMES: &[&str] = &["max", "min"];
 
@@ -181,6 +199,7 @@ pub(crate) fn is_identifier(name: &str) -> bool {
     let mut bytes = name.bytes();
     name != "_"
         && !RESERVED_NAMES.contains(&name)
+        && !SCANNED_NAMES.contains(&name)
         && bytes
             .next()
             .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
@@ -822,6 +841,14 @@ mod tests {
     }
 
     #[test]
+    fn names_the_source_checks_refuse_are_not_identifiers() {
+        for name in SCANNED_NAMES {
+            assert!(!is_identifier(name), "{name}");
+        }
+        assert!(is_identifier("max") && is_identifier("configure"));
+    }
+
+    #[test]
     fn sig_rejects_invalid_shapes_names_and_types() {
         for source in [
             "() -> u8",
@@ -843,6 +870,9 @@ mod tests {
             "(self: u8) -> u8",
             "(true: bool) -> bool",
             "(false: bool) -> bool",
+            "(cfg: u8) -> u8",
+            "(std: u8) -> u8",
+            "(path: u8) -> u8",
         ] {
             assert!(source.parse::<Sig>().is_err(), "{source}");
         }

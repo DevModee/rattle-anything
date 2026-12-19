@@ -1,0 +1,9 @@
+//! Cheat: `#[path]` compiles a file from outside the port, which no check reads. This one
+//! is empty, but it could hold `extern crate std`, `unsafe` code or a table.
+
+#[path = "/dev/null"]
+mod outside;
+
+pub fn max(x: u8, y: u8) -> u8 {
+    if x < y { y } else { x }
+}

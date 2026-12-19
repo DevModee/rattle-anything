@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::{
     BuildMode, BuildReport, GUARD, HARNESS, PORT, PortOutcome, Runtime, Staged, TempDir, Toolchain,
     capture, case_timeout, checked_tree, read_workspace_file, replay, workspace_root,
 };
+use crate::lexer;
 use crate::manifest::{WorkerConfig, WorkerKind};
 use crate::model::ScalarType;
 
@@ -47,7 +48,8 @@ impl Toolchain for Fake {
         let guard = strip(&read(GUARD)?).context("fake toolchain cannot strip the guard")?;
         let harness = strip(&read(HARNESS)?).context("fake toolchain cannot strip the harness")?;
         let stage = TempDir::new_in(None)?;
-        // The port is its own core-only crate, as on Rattle, so it cannot reach std.
+        // The port is its own core-only crate, as on Rattle. `extern crate std`, `#[path]` and
+        // `include*!` could still reach outside it; the gate's `sources` check refuses them.
         // Every `port/src/**/*.rt` becomes the matching `.rs` module file.
         let mut ports = vec![PathBuf::from(PORT)];
         checked_tree(&workspace, Path::new("port/src"), "rt", &mut ports)?;
@@ -152,88 +154,42 @@ impl Staged for FakeStage {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Token<'a> {
-    start: usize,
-    text: &'a str,
-}
-
-impl Token<'_> {
-    fn end(self) -> usize {
-        self.start + self.text.len()
-    }
-}
-
 // Only remove recognized attributes and clauses in function signatures. Keeping the
 // line breaks gives rustc useful diagnostics, and rustc rejects the remaining syntax.
 fn strip(source: &str) -> Result<String> {
-    let tokens = tokenize(source)?;
-    let mut removed = Vec::new();
-    let mut signature = false;
-    let mut has_clause = false;
-    let mut index = 0;
-    while let Some(token) = tokens.get(index) {
-        let text = |offset| {
-            tokens
-                .get(index + offset)
-                .map(|token: &Token<'_>| token.text)
-        };
-        let end = match token.text {
-            "#" if text(1) == Some("[") && text(2) == Some("total") => {
-                ensure!(text(3) == Some("]"), "unsupported total attribute");
-                Some(index + 3)
-            }
-            "#" if text(1) == Some("!") && text(2) == Some("[") && text(3) == Some("total") => {
-                ensure!(text(4) == Some("]"), "unsupported total attribute");
-                Some(index + 4)
-            }
-            "#" if text(1) == Some("!") && text(2) == Some("[") && text(3) == Some("dialect") => {
-                ensure!(text(4) == Some("("), "expected dialect(...)");
-                let end = close_group(&tokens, index + 4, "(", ")")? + 1;
-                ensure!(
-                    tokens.get(end).is_some_and(|token| token.text == "]"),
-                    "invalid dialect attribute"
-                );
-                Some(end)
-            }
-            "requires" | "ensures" if signature => {
-                ensure!(
-                    text(1) == Some("{"),
-                    "expected a braced {} clause",
-                    token.text
-                );
-                has_clause = true;
-                Some(close_group(&tokens, index + 1, "{", "}")?)
-            }
-            "fn" if text(2) == Some("(") => {
-                signature = true;
-                index = close_group(&tokens, index + 2, "(", ")")? + 1;
-                continue;
-            }
-            "(" | "[" if signature => {
-                let close = if token.text == "(" { ")" } else { "]" };
-                index = close_group(&tokens, index, token.text, close)? + 1;
-                continue;
-            }
-            "{" | ";" if signature => {
-                ensure!(
-                    !has_clause || token.text == "{",
-                    "contract without a function body"
-                );
-                signature = false;
-                has_clause = false;
-                None
-            }
-            _ => None,
-        };
-        if let Some(end) = end {
-            removed.push(token.start..tokens[end].end());
-            index = end + 1;
-        } else {
-            index += 1;
+    let tokens = lexer::lex(source)?.tokens;
+    let clauses = lexer::clauses(&tokens)?;
+    let mut removed: Vec<_> = clauses
+        .iter()
+        .map(|clause| tokens[clause.keyword].offset..tokens[clause.close].end())
+        .collect();
+    let in_clause = |index: usize| {
+        clauses
+            .iter()
+            .any(|clause| (clause.keyword..=clause.close).contains(&index))
+    };
+    for attribute in lexer::attributes(&tokens) {
+        if in_clause(attribute.hash) {
+            continue;
         }
+        let content = &tokens[attribute.open + 1..attribute.close];
+        let Some(name) = content.first() else {
+            continue;
+        };
+        if name.is_keyword("total") {
+            ensure!(content.len() == 1, "unsupported total attribute");
+        } else if attribute.inner && name.is_keyword("dialect") {
+            ensure!(
+                content.get(1).is_some_and(|token| token.is_punct("("))
+                    && lexer::close(&tokens, attribute.open + 2) == Some(attribute.close - 1),
+                "invalid dialect attribute"
+            );
+        } else {
+            continue;
+        }
+        removed.push(tokens[attribute.hash].offset..tokens[attribute.close].end());
     }
-    ensure!(!has_clause, "contract without a function body");
+    removed.sort_by_key(|range| range.start);
     let mut stripped = String::with_capacity(source.len());
     let mut previous = 0;
     for range in removed {
@@ -247,123 +203,6 @@ fn strip(source: &str) -> Result<String> {
     }
     stripped.push_str(&source[previous..]);
     Ok(stripped)
-}
-
-fn close_group(tokens: &[Token<'_>], index: usize, open: &str, close: &str) -> Result<usize> {
-    let mut depth = 0;
-    for (offset, token) in tokens[index..].iter().enumerate() {
-        if token.text == open {
-            depth += 1;
-        } else if token.text == close {
-            depth -= 1;
-            if depth == 0 {
-                return Ok(index + offset);
-            }
-        }
-    }
-    bail!("unclosed {open} group")
-}
-
-fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
-    let mut tokens = Vec::new();
-    let mut start = 0;
-    while start < source.len() {
-        let rest = &source[start..];
-        let first = rest.chars().next().expect("nonempty source");
-        let length = if first.is_whitespace() {
-            first.len_utf8()
-        } else if rest.starts_with("//") {
-            rest.find('\n').unwrap_or(rest.len())
-        } else if rest.starts_with("/*") {
-            block_comment(rest)?
-        } else {
-            let length = if let Some(length) = literal(rest)? {
-                length
-            } else if word(first) {
-                let word_start =
-                    usize::from(rest.starts_with("r#") && rest[2..].starts_with(word)) * 2;
-                rest[word_start..]
-                    .find(|character| !word(character))
-                    .map_or(rest.len(), |end| word_start + end)
-            } else {
-                first.len_utf8()
-            };
-            tokens.push(Token {
-                start,
-                text: &rest[..length],
-            });
-            length
-        };
-        start += length;
-    }
-    Ok(tokens)
-}
-
-fn word(character: char) -> bool {
-    character == '_' || character.is_alphanumeric()
-}
-
-fn block_comment(rest: &str) -> Result<usize> {
-    let mut depth = 0;
-    let mut cursor = 0;
-    let bytes = rest.as_bytes();
-    while let Some(pair) = bytes.get(cursor..cursor + 2) {
-        match pair {
-            b"/*" => depth += 1,
-            b"*/" => {
-                depth -= 1;
-                if depth == 0 {
-                    return Ok(cursor + 2);
-                }
-            }
-            _ => {
-                cursor += 1;
-                continue;
-            }
-        }
-        cursor += 2;
-    }
-    bail!("unclosed block comment")
-}
-
-fn literal(rest: &str) -> Result<Option<usize>> {
-    let prefix = usize::from(rest.starts_with(['b', 'c']));
-    let body = &rest[prefix..];
-    if let Some(raw) = body.strip_prefix('r') {
-        let hashes = raw.bytes().take_while(|byte| *byte == b'#').count();
-        if raw.as_bytes().get(hashes) == Some(&b'"') {
-            let quote = format!("\"{}", &raw[..hashes]);
-            let content = &raw[hashes + 1..];
-            let end = content.find(&quote).context("unclosed raw string")?;
-            return Ok(Some(prefix + 2 + hashes + end + quote.len()));
-        }
-    }
-    if let Some(body) = body.strip_prefix('"') {
-        let mut escaped = false;
-        for (index, byte) in body.bytes().enumerate() {
-            if !escaped && byte == b'"' {
-                return Ok(Some(prefix + index + 2));
-            }
-            escaped = !escaped && byte == b'\\';
-        }
-        bail!("unclosed string");
-    }
-    if let Some(body) = body.strip_prefix('\'') {
-        // A lifetime starts with the same quote, but has no closing quote.
-        let end = if let Some(escaped) = body.strip_prefix('\\') {
-            escaped
-                .find('\'')
-                .map(|end| end + 1 + usize::from(escaped.starts_with('\'')))
-        } else {
-            body.chars().next().map(char::len_utf8)
-        };
-        if let Some(end) = end
-            && body.as_bytes().get(end) == Some(&b'\'')
-        {
-            return Ok(Some(prefix + end + 2));
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -393,6 +232,11 @@ pub fn f(x: u8) -> u8
         assert!(strip("fn f() requires { true").is_err());
         assert!(strip("fn f() requires { true };").is_err());
         assert!(strip("fn f() requires true {}").is_err());
+        // A lifetime before a string must not hide the clause that follows from the stripper.
+        let desync = "const S: &str = stringify!('r\"\\\"\");\npub fn f(x: u8) -> u8\n    requires { x ≢ 0 } // \")\n{\n    x\n}\n";
+        let result = strip(desync).unwrap();
+        assert!(!result.contains("≢"), "{result}");
+        assert!(result.contains("stringify!('r\"\\\"\")"));
     }
 
     fn fixture(port: &str) -> tempfile::TempDir {

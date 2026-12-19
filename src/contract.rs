@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 
 use crate::cli::{AcceptArgs, EXIT_PASS, EXIT_USAGE, Global};
+use crate::lexer::{self, Kind, Lexed, Token};
 use crate::manifest::{self, Manifest};
 use crate::model::{CONTRACTS_FILE, ClauseKind, ClauseStatus, ContractSet, Sig, write_atomic};
 use crate::report::NOT_PROVED;
@@ -476,148 +477,26 @@ fn split_lines(source: &str) -> Vec<LineSpan<'_>> {
     lines
 }
 
-#[derive(Default)]
-struct LexState {
-    block_comment_depth: usize,
-    in_string: bool,
-    raw_string_hashes: Option<usize>,
-    brace_depth: usize,
-}
+/// Attributes the contracted function may carry. Any other, such as `#[test]`, could remove
+/// or replace it without touching its clauses.
+const TARGET_ATTRIBUTES: &[&str] = &[
+    "total",
+    "inline",
+    "cold",
+    "must_use",
+    "track_caller",
+    "doc",
+    "allow",
+    "expect",
+    "warn",
+    "deny",
+    "forbid",
+];
 
-impl LexState {
-    fn is_top_level(&self) -> bool {
-        self.block_comment_depth == 0
-            && !self.in_string
-            && self.raw_string_hashes.is_none()
-            && self.brace_depth == 0
-    }
-
-    /// Advances over one line, appending its code (without comments, strings and char
-    /// literals) to `code` and tracking brace depth.
-    fn advance_line(&mut self, line: &str, code: &mut Vec<u8>) {
-        let bytes = line.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if self.block_comment_depth > 0 {
-                if bytes.get(i..i + 2) == Some(b"/*") {
-                    self.block_comment_depth += 1;
-                    i += 2;
-                } else if bytes.get(i..i + 2) == Some(b"*/") {
-                    self.block_comment_depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if let Some(hashes) = self.raw_string_hashes {
-                if bytes[i] == b'"'
-                    && bytes[i + 1..]
-                        .get(..hashes)
-                        .is_some_and(|slice| slice.iter().all(|&b| b == b'#'))
-                {
-                    self.raw_string_hashes = None;
-                    i += 1 + hashes;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if self.in_string {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                } else if bytes[i] == b'"' {
-                    self.in_string = false;
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-
-            if bytes.get(i..i + 2) == Some(b"//") {
-                break;
-            }
-            if bytes.get(i..i + 2) == Some(b"/*") {
-                self.block_comment_depth += 1;
-                i += 2;
-                continue;
-            }
-            // Raw string literal: r"...", r#"..."#, br"...", cr#"...".
-            let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
-            if !prev_is_ident {
-                let prefix_len = usize::from(matches!(bytes[i], b'b' | b'c'));
-                if bytes.get(i + prefix_len) == Some(&b'r') {
-                    let after_r = i + prefix_len + 1;
-                    let hashes = bytes[after_r..].iter().take_while(|&&b| b == b'#').count();
-                    if bytes.get(after_r + hashes) == Some(&b'"') {
-                        self.raw_string_hashes = Some(hashes);
-                        i = after_r + hashes + 1;
-                        continue;
-                    }
-                }
-            }
-            if bytes[i] == b'"' {
-                self.in_string = true;
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'\'' {
-                // Skip char literals like `'"'` or `'\''` so they don't toggle string state.
-                if let Some(skip) = char_literal_len(&line[i..]) {
-                    code.push(b' ');
-                    i += skip;
-                    continue;
-                }
-            }
-            match bytes[i] {
-                b'{' => self.brace_depth += 1,
-                b'}' => self.brace_depth = self.brace_depth.saturating_sub(1),
-                _ => {}
-            }
-            code.push(bytes[i]);
-            i += 1;
-        }
-        code.push(b'\n');
-    }
-}
-
-/// Returns `source` with comments, strings and char literals removed.
-fn code_only(source: &str) -> String {
-    let mut state = LexState::default();
-    let mut code = Vec::with_capacity(source.len());
-    for line in split_lines(source) {
-        state.advance_line(line.text, &mut code);
-    }
-    String::from_utf8_lossy(&code).into_owned()
-}
-
-/// Splits code into identifier tokens (raw `r#name` reads as `name`) and punctuation bytes.
-fn code_tokens(code: &str) -> Vec<&str> {
-    let bytes = code.as_bytes();
-    let mut tokens = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-        } else if is_ident_byte(b) || b >= 0x80 {
-            if bytes[i..].starts_with(b"r#") && bytes.get(i + 2).is_some_and(|&n| is_ident_byte(n))
-            {
-                i += 2;
-            }
-            let start = i;
-            while i < bytes.len() && (is_ident_byte(bytes[i]) || bytes[i] >= 0x80) {
-                i += 1;
-            }
-            tokens.push(&code[start..i]);
-        } else {
-            tokens.push(&code[i..i + 1]);
-            i += 1;
-        }
-    }
-    tokens
-}
+/// Items other than `fn` that would make `NAME` mean something else.
+const NAMED_ITEMS: &[&str] = &[
+    "const", "static", "type", "mod", "struct", "enum", "union", "trait",
+];
 
 /// Rust keywords that may precede `!` without starting a macro call, as in `if !(a)`.
 const KEYWORDS: &[&str] = &[
@@ -627,47 +506,132 @@ const KEYWORDS: &[&str] = &[
     "type", "unsafe", "use", "where", "while", "yield",
 ];
 
+fn lex_port<'a>(source: &'a str, shown: &str) -> Result<Lexed<'a>> {
+    lexer::lex(source).map_err(|error| anyhow!("{shown}: cannot lex the port: {error}"))
+}
+
+/// Refuses non-ASCII characters outside comments, literals and clause bodies, where rustc
+/// may read them as whitespace or as part of an identifier.
+fn check_ascii(lexed: &Lexed<'_>, shown: &str) -> Result<()> {
+    let stray = lexed
+        .stray_non_ascii()
+        .map_err(|error| anyhow!("{shown}: {error}"))?;
+    if let Some(found) = stray.first() {
+        bail!(
+            "{shown}:{}: non-ASCII character U+{:04X} outside comments, strings and clauses",
+            found.line,
+            u32::from(found.character)
+        );
+    }
+    Ok(())
+}
+
 /// Refuses code that can compile the contracted function out or define it out of sight:
-/// any `cfg` or `cfg_attr`, any macro definition, and any macro call that names `func`.
-fn check_no_hidden_definition(tokens: &[&str], func: &str, shown: &str) -> Result<()> {
-    for (index, &token) in tokens.iter().enumerate() {
+/// `cfg`-like names in attributes, `use` items or macro calls, any macro definition, and any
+/// macro call that names `func`.
+fn check_no_hidden_definition(tokens: &[Token<'_>], func: &str, shown: &str) -> Result<()> {
+    let conditional = |token: &Token<'_>| {
+        token
+            .name()
+            .filter(|name| name.starts_with("cfg"))
+            .map(|name| {
+                anyhow!(
+                    "{shown}:{}: `{name}` is not allowed in the port; conditional code is neither checked nor proved",
+                    token.line
+                )
+            })
+    };
+    for attribute in lexer::attributes(tokens) {
+        if let Some(error) = tokens[attribute.open + 1..attribute.close]
+            .iter()
+            .find_map(conditional)
+        {
+            return Err(error);
+        }
+    }
+    for item in lexer::use_items(tokens) {
+        if let Some(error) = tokens[item].iter().find_map(conditional) {
+            return Err(error);
+        }
+    }
+    for (index, token) in tokens.iter().enumerate() {
+        let bang = tokens.get(index + 1).is_some_and(|next| next.is_punct("!"));
+        if bang && let Some(error) = conditional(token) {
+            return Err(error);
+        }
         ensure!(
-            !matches!(token, "cfg" | "cfg_attr"),
-            "{shown}: `{token}` is not allowed in the port; conditional code is neither checked nor proved"
+            token.name() != Some("macro_rules") && !token.is_keyword("macro"),
+            "{shown}:{}: macro definitions are not allowed in the port",
+            token.line
         );
-        ensure!(
-            !matches!(token, "macro_rules" | "macro"),
-            "{shown}: macro definitions are not allowed in the port"
-        );
-        let starts_call = token.bytes().all(is_ident_byte)
-            && !KEYWORDS.contains(&token)
-            && tokens.get(index + 1) == Some(&"!")
-            && matches!(tokens.get(index + 2), Some(&("(" | "[" | "{")));
+        let starts_call = token.name().is_some()
+            && !(token.kind == Kind::Ident && KEYWORDS.contains(&token.text))
+            && bang
+            && tokens.get(index + 2).is_some_and(|open| {
+                matches!(open.text, "(" | "[" | "{") && open.kind == Kind::Punct
+            });
         if starts_call {
-            let mut depth = 0usize;
-            for &inner in &tokens[index + 2..] {
-                match inner {
-                    "(" | "[" | "{" => depth += 1,
-                    ")" | "]" | "}" => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => ensure!(
-                        inner != func,
-                        "{shown}: the macro call `{token}!` must not name `{func}`"
-                    ),
-                }
+            let close = lexer::close(tokens, index + 2).unwrap_or(tokens.len());
+            for inner in &tokens[index + 3..close] {
+                ensure!(
+                    inner.name() != Some(func),
+                    "{shown}:{}: the macro call `{}!` must not name `{func}`",
+                    inner.line,
+                    token.text
+                );
             }
         }
     }
     Ok(())
 }
 
+/// Counts `fn <func>` and refuses anything else that could stand in for it: another item
+/// named `<func>`, a rename to `<func>`, a `use` item naming `<func>`, or a glob `use`.
+fn check_names(tokens: &[Token<'_>], func: &str, shown: &str) -> Result<usize> {
+    let named = |token: Option<&Token<'_>>| token.and_then(Token::name) == Some(func);
+    let mut definitions = 0usize;
+    for (index, token) in tokens.iter().enumerate() {
+        let next = tokens.get(index + 1);
+        if token.is_keyword("fn") && named(next) {
+            definitions += 1;
+        }
+        if let Some(keyword) = NAMED_ITEMS.iter().find(|keyword| token.is_keyword(keyword)) {
+            let name = if next.is_some_and(|next| next.is_keyword("mut")) {
+                tokens.get(index + 2)
+            } else {
+                next
+            };
+            ensure!(
+                !named(name),
+                "{shown}:{}: `{keyword} {func}` is not allowed; only the one `fn {func}` may use the name",
+                token.line
+            );
+        }
+        ensure!(
+            !(token.is_keyword("as") && named(next)),
+            "{shown}:{}: renaming anything to `{func}` is not allowed",
+            token.line
+        );
+    }
+    for item in lexer::use_items(tokens) {
+        let item = &tokens[item];
+        ensure!(
+            !item.iter().any(|token| token.name() == Some(func)),
+            "{shown}:{}: `use` items naming `{func}` are not allowed",
+            item[0].line
+        );
+        ensure!(
+            !item.iter().any(|token| token.is_punct("*")),
+            "{shown}:{}: glob `use` items are not allowed; import each name",
+            item[0].line
+        );
+    }
+    Ok(definitions)
+}
+
 /// Refuses port sources unless `fn <func>` is defined exactly once across
-/// `rattle/port/src/**/*.rt`, no `use` item brings another `<func>` into scope, and no
-/// `cfg` or macro can hide or replace the definition.
+/// `rattle/port/src/**/*.rt`, nothing else can stand in for it, no `cfg` or macro can hide
+/// or replace the definition, and every file lexes as rustc would with no stray non-ASCII.
 fn check_single_definition(dir: &Path, func: &str) -> Result<()> {
     let src_dir = dir.join(WORKSPACE_DIR).join(PORT_SRC_DIR);
     let mut files = Vec::new();
@@ -676,22 +640,11 @@ fn check_single_definition(dir: &Path, func: &str) -> Result<()> {
     for path in &files {
         let source =
             fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let code = code_only(&source);
-        let tokens = code_tokens(&code);
-        let shown = path.strip_prefix(dir).unwrap_or(path).display();
-        check_no_hidden_definition(&tokens, func, &shown.to_string())?;
-        for (index, pair) in tokens.windows(2).enumerate() {
-            if pair == ["fn", func] {
-                definitions += 1;
-            }
-            if pair[0] == "use" {
-                let statement = tokens[index + 1..].iter().take_while(|&&t| t != ";");
-                ensure!(
-                    !statement.into_iter().any(|&t| t == func),
-                    "{shown}: `use` items naming `{func}` are not allowed"
-                );
-            }
-        }
+        let shown = path.strip_prefix(dir).unwrap_or(path).display().to_string();
+        let lexed = lex_port(&source, &shown)?;
+        check_ascii(&lexed, &shown)?;
+        check_no_hidden_definition(&lexed.tokens, func, &shown)?;
+        definitions += check_names(&lexed.tokens, func, &shown)?;
     }
     ensure!(
         definitions == 1,
@@ -717,47 +670,45 @@ fn collect_rt_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+/// Refuses outer attributes on the contracted function outside [`TARGET_ATTRIBUTES`].
+fn check_target_attributes(
+    source: &str,
+    tokens: &[Token<'_>],
+    pub_index: usize,
+    func: &str,
+) -> Result<()> {
+    let mut end = pub_index;
+    while end > 0 && tokens[end - 1].is_punct("]") {
+        let close = end - 1;
+        let open = (0..close)
+            .rev()
+            .find(|&open| lexer::close(tokens, open) == Some(close))
+            .context("unbalanced `]`")?;
+        if open > 0 && tokens[open - 1].is_punct("!") {
+            break;
+        }
+        ensure!(
+            open > 0 && tokens[open - 1].is_punct("#"),
+            "unexpected function shape for `pub fn {func}`: `]` before it is not an attribute"
+        );
+        let hash = open - 1;
+        let name = tokens.get(open + 1);
+        let allowed = name
+            .is_some_and(|name| name.kind == Kind::Ident && TARGET_ATTRIBUTES.contains(&name.text))
+            && !tokens.get(open + 2).is_some_and(|next| next.is_punct("::"));
+        ensure!(
+            allowed,
+            "`pub fn {func}` must not carry `{}`; it may only carry #[{}]",
+            &source[tokens[hash].offset..tokens[close].end()],
+            TARGET_ATTRIBUTES.join("], #[")
+        );
+        end = hash;
+    }
+    Ok(())
 }
 
-fn char_literal_len(rest: &str) -> Option<usize> {
-    let body = rest.strip_prefix('\'')?;
-    if let Some(escaped) = body.strip_prefix('\\') {
-        let mut chars = escaped.char_indices();
-        let (_, first) = chars.next()?;
-        let after_escape = if first == '\'' || first == '\\' || first == '"' {
-            1
-        } else {
-            escaped.find('\'')?
-        };
-        if escaped.as_bytes().get(after_escape) == Some(&b'\'') {
-            return Some(2 + after_escape + 1);
-        }
-        None
-    } else {
-        let ch = body.chars().next()?;
-        let len = ch.len_utf8();
-        if body.as_bytes().get(len) == Some(&b'\'') {
-            Some(1 + len + 1)
-        } else {
-            None
-        }
-    }
-}
-
-/// Checks if a top-level line declares `pub fn <func>` (with exact identifier boundary).
-fn starts_pub_fn(line: &str, func: &str) -> Option<usize> {
-    let after_pub = line.strip_prefix("pub fn ")?;
-    let after_name = after_pub.strip_prefix(func)?;
-    if after_name
-        .as_bytes()
-        .first()
-        .is_some_and(|&b| is_ident_byte(b))
-    {
-        return None;
-    }
-    Some("pub fn ".len() + func.len())
+fn starts_line(source: &str, offset: usize) -> bool {
+    offset == 0 || source[..offset].ends_with('\n')
 }
 
 /// Validates a single-line `requires { ... }` or `ensures { ... }` clause between signature and `{`.
@@ -795,18 +746,28 @@ fn is_valid_clause_line(line: &str) -> bool {
 }
 
 fn parse_target_fn(source: &str, func: &str, expected_sig: &Sig) -> Result<ParsedTargetFn> {
+    let lexed = lex_port(source, &format!("{WORKSPACE_DIR}/{PORT_LIB}"))?;
+    let tokens = &lexed.tokens;
     let lines = split_lines(source);
-    let mut state = LexState::default();
+    let mut depth = 0usize;
     let mut matches = Vec::new();
-    let mut code = Vec::new();
-
-    for (idx, line) in lines.iter().enumerate() {
-        if state.is_top_level()
-            && let Some(sig_offset) = starts_pub_fn(line.text, func)
+    for (index, token) in tokens.iter().enumerate() {
+        if token.is_punct("{") {
+            depth += 1;
+        } else if token.is_punct("}") {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0
+            && token.is_keyword("pub")
+            && starts_line(source, token.offset)
+            && tokens
+                .get(index + 1)
+                .is_some_and(|next| next.is_keyword("fn") && next.line == token.line)
+            && tokens
+                .get(index + 2)
+                .is_some_and(|next| next.name() == Some(func) && next.line == token.line)
         {
-            matches.push((idx, sig_offset));
+            matches.push(index);
         }
-        state.advance_line(line.text, &mut code);
     }
 
     ensure!(
@@ -818,20 +779,12 @@ fn parse_target_fn(source: &str, func: &str, expected_sig: &Sig) -> Result<Parse
         "found multiple definitions of `pub fn {func}` in {WORKSPACE_DIR}/{PORT_LIB}"
     );
 
-    let (header_idx, sig_offset) = matches[0];
-    let attributes = lines[..header_idx]
-        .iter()
-        .rev()
-        .map(|line| line.text.trim())
-        .take_while(|text| text.starts_with("#["));
-    for attribute in attributes {
-        ensure!(
-            !attribute.starts_with("#[cfg"),
-            "`pub fn {func}` must not be conditionally compiled ({attribute})"
-        );
-    }
+    let pub_index = matches[0];
+    check_target_attributes(source, tokens, pub_index, func)?;
+    let header_idx = tokens[pub_index].line - 1;
     let header_line = &lines[header_idx];
-    let after_name = &header_line.text[sig_offset..];
+    let after_name =
+        &source[tokens[pub_index + 2].end()..header_line.start + header_line.text.len()];
     ensure!(
         after_name.starts_with('('),
         "unexpected function shape for `pub fn {func}`: expected `(` immediately after name"
@@ -1400,6 +1353,114 @@ mod tests {
                 "{source}: {error:#}"
             );
         }
+    }
+
+    fn frozen_error(dir: &Path) -> String {
+        format!("{:#}", verify_frozen(dir).unwrap_err())
+    }
+
+    #[test]
+    fn verify_frozen_refuses_attributes_and_items_that_replace_the_port() {
+        let temp = proved_max();
+        let lib = temp.path().join(WORKSPACE_DIR).join(PORT_LIB);
+        let accepted = fs::read_to_string(&lib).unwrap();
+        let header = "pub fn max(x: u8, y: u8) -> u8\n";
+        for (attributes, message) in [
+            ("#[test]\n", "must not carry `#[test]`"),
+            ("#[test\n]\n", "must not carry"),
+            ("#[inline]\n#[bench]\n", "must not carry `#[bench]`"),
+            ("#[rustfmt::skip]\n", "must not carry"),
+            ("#[r#test]\n", "must not carry"),
+        ] {
+            fs::write(
+                &lib,
+                accepted.replace(header, &format!("{attributes}{header}")),
+            )
+            .unwrap();
+            let error = frozen_error(temp.path());
+            assert!(error.contains(message), "{attributes}: {error}");
+        }
+        for allowed in ["#[total]\n#[inline(always)]\n", "/// Doc.\n#[must_use]\n"] {
+            fs::write(
+                &lib,
+                accepted.replace(header, &format!("{allowed}{header}")),
+            )
+            .unwrap();
+            verify_frozen(temp.path()).unwrap();
+        }
+        fs::write(&lib, &accepted).unwrap();
+
+        let extra = temp.path().join(WORKSPACE_DIR).join("port/src/extra.rt");
+        for (source, message) in [
+            (
+                "fn other(x: u8, y: u8) -> u8 { x }\npub const max: fn(u8, u8) -> u8 = other;\n",
+                "`const max` is not allowed",
+            ),
+            ("static mut max: u8 = 0;\n", "`static max` is not allowed"),
+            ("mod max {}\n", "`mod max` is not allowed"),
+            ("type r#max = u8;\n", "`type max` is not allowed"),
+            ("use core::cmp::*;\n", "glob `use`"),
+            (
+                "use core::cmp::{min as r#max};\n",
+                "renaming anything to `max`",
+            ),
+            ("pub use core::cmp::max;\n", "`use` items naming `max`"),
+            ("fn/**/max() {}\n", "exactly one `fn max`"),
+            ("fn helper() { r#if!(max); }\n", "must not name `max`"),
+        ] {
+            fs::write(&extra, source).unwrap();
+            let error = frozen_error(temp.path());
+            assert!(error.contains(message), "{source}: {error}");
+        }
+    }
+
+    #[test]
+    fn verify_frozen_lexes_like_rustc() {
+        let temp = proved_max();
+        let extra = temp.path().join(WORKSPACE_DIR).join("port/src/extra.rt");
+        for (source, message) in [
+            // rustc reads U+200E as whitespace, so this is `#[cfg(any())]`.
+            (
+                "#[ cfg\u{200E}(any())]\nfn helper() {}\n",
+                "non-ASCII character U+200E",
+            ),
+            (
+                "fn helper() { let \u{e9} = 1; }\n",
+                "non-ASCII character U+00E9",
+            ),
+            // A lifetime before a string must not hide the rest of the file.
+            (
+                "const S: &str = stringify!('r\"\\\"\");\nfn max() {} // \")\n",
+                "exactly one `fn max`",
+            ),
+            ("const S: &str = \"open;\n", "cannot lex"),
+            ("fn helper() { cfg!(test); }\n", "`cfg` is not allowed"),
+            (
+                "use core::cfg_select as pick;\n",
+                "`cfg_select` is not allowed",
+            ),
+        ] {
+            fs::write(&extra, source).unwrap();
+            let error = frozen_error(temp.path());
+            assert!(error.contains(message), "{source}: {error}");
+        }
+        for honest in [
+            "// ≡ in a comment, \"≤\" in a string\nfn helper() -> u8 { let cfg = 1; cfg }\n",
+            "mod math {\n    pub fn larger(x: u8, y: u8) -> u8 { if x < y { y } else { x } }\n}\n",
+        ] {
+            fs::write(&extra, honest).unwrap();
+            verify_frozen(temp.path()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_raw_target_name_is_the_same_function() {
+        let sig: Sig = "(x: u8, y: u8) -> u8".parse().unwrap();
+        let source = "pub fn r#max(x: u8, y: u8) -> u8 {\n    x\n}\n";
+        let parsed = parse_target_fn(source, "max", &sig).unwrap();
+        assert_eq!(parsed.header_sig, "pub fn max(x: u8, y: u8) -> u8");
+        let hidden = "#[cfg(any())]\npub fn max(x: u8, y: u8) -> u8 {\n    x\n}\n";
+        assert!(parse_target_fn(hidden, "max", &sig).is_err());
     }
 
     #[test]
