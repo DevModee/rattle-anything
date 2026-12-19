@@ -9,10 +9,10 @@ Reports carry two separate statuses.
 
 ## verification
 
-- `proved`: a full proved `//harness:harness` build on a real worker succeeded, the contracts are frozen, and that binary was the one replayed. It means Rattle proved the accepted contracts for the port.
+- `proved`: a full proved `//harness:harness` build on a real worker succeeded. From a plain `gate`, it also means the contracts are frozen and that binary was the one replayed; only then does it mean Rattle proved the accepted contracts for the port. `compare --proved` and `prove` print `proved` for the build alone, without those two conditions.
 - `trial`: `prove --only` ran a development target. Printed as `TRIAL — no verdict`.
-- `simulated`: the fake toolchain was used. Printed as `SIMULATED — nothing was proved`. `gate --simulated` writes no status.
-- `failed`: the proved build did not succeed.
+- `simulated`: the fake toolchain was used, or `gate --simulated` was requested (on any worker). Printed as `SIMULATED — nothing was proved`. `gate --simulated` writes no status.
+- `failed`: no successful real proved build backs this report. Either the proved build failed, or the command ran an unproved build, such as `compare` without `--proved`.
 
 ## Never claimed
 
