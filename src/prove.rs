@@ -343,7 +343,10 @@ pub fn prove_with_toolchain(
 }
 
 /// Hash of `contracts.toml` and every file under the workspace, by path and content.
-fn project_fingerprint(dir: &Path) -> Result<String> {
+///
+/// Taken before staging and again after a build, it shows whether what was built and
+/// checked is still the project on disk.
+pub(crate) fn project_fingerprint(dir: &Path) -> Result<String> {
     fn walk(root: &Path, relative: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
         for entry in fs::read_dir(root.join(relative))
             .with_context(|| format!("reading {}", root.join(relative).display()))?
@@ -853,9 +856,7 @@ mod tests {
         assert_eq!(trial_report.honesty, vec![TRIAL, NOT_PROVED]);
         assert_eq!(
             seen.lock().unwrap().last(),
-            Some(&BuildMode::Trial {
-                only: "max".into()
-            })
+            Some(&BuildMode::Trial { only: "max".into() })
         );
         assert_eq!(trial_report.open_goals.len(), 1);
         assert_eq!(

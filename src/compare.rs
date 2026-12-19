@@ -12,10 +12,10 @@ use crate::model::{
     CASES_FILE, CONTRACTS_FILE, Case, ClauseStatus, ContractSet, OriginalOutcome, Outcome, Sig,
     read_cases, wire_args,
 };
-use crate::record;
 use crate::report::{Behavior, NOT_PROVED, Report, Verification};
 use crate::scaffold::WORKSPACE_DIR;
 use crate::toolchain::{self, BuildMode, BuildReport, Staged, WorkerUnavailable};
+use crate::{contract, prove, record};
 
 /// The observed port outcome for one recorded or held-out case.
 #[derive(Debug)]
@@ -112,30 +112,48 @@ fn compare(global: &Global, args: &CompareArgs, output: &mut impl Write) -> Resu
     if args.proved && worker.config.kind != WorkerKind::Fake {
         worker.config.proof_pin()?;
     }
-    // The toolchain refuses `..` in workspace paths, so a relative `-C ../proj` is resolved first.
-    let mut staged = dir
-        .canonicalize()
-        .map_err(anyhow::Error::from)
-        .and_then(|dir| toolchain.stage(&dir.join(WORKSPACE_DIR)))
-        .context("staging the workspace")?;
     let mode = if args.proved {
         BuildMode::Proved
     } else {
         BuildMode::Unproved
     };
+    let worker = worker.config.kind;
+    // A real proved build is bound to the project as staged: contracts and workspace.
+    let snapshot = if mode == BuildMode::Proved && worker != WorkerKind::Fake {
+        Some(prove::project_fingerprint(dir)?)
+    } else {
+        None
+    };
+    // The toolchain refuses `..` in workspace paths, so a relative `-C ../proj` is resolved first.
+    let staged = dir
+        .canonicalize()
+        .map_err(anyhow::Error::from)
+        .and_then(|dir| toolchain.stage(&dir.join(WORKSPACE_DIR)));
+    let mut staged = match staged {
+        Ok(staged) => staged,
+        Err(error) if error_code(&error, EXIT_FAIL) == EXIT_WORKER => {
+            return Err(error.context("staging the workspace"));
+        }
+        // A port the toolchain cannot stage fails the comparison, as a failed build does.
+        Err(error) => {
+            return write_error(
+                output,
+                global.json,
+                EXIT_FAIL,
+                Some(Report::new(
+                    Behavior::Fail,
+                    verification(worker, mode, None, None),
+                )),
+                &format!("staging the workspace: {error:#}"),
+            );
+        }
+    };
     let build = staged.build(mode.clone()).context("building the harness")?;
-    let clauses = dir.join(CONTRACTS_FILE).exists()
-        && ContractSet::load(dir)?
-            .clauses
-            .iter()
-            .any(|clause| clause.status() != ClauseStatus::Candidate);
-    let mut report = Report::new(
-        Behavior::Fail,
-        verification(worker.config.kind, mode, &build, clauses),
-    );
+    let mut report = Report::new(Behavior::Fail, Verification::Failed);
     report.checked = build.checked;
 
     if !build.success {
+        report.verification = verification(worker, mode, Some(&build), None);
         let error = format!("harness build failed\n{}", build.log.trim_end());
         return write_error(
             output,
@@ -145,6 +163,23 @@ fn compare(global: &Global, args: &CompareArgs, output: &mut impl Write) -> Resu
             error.trim_end(),
         );
     }
+    // Contracts are read only for a real proved build, the one status they decide.
+    let accepted = match &snapshot {
+        Some(snapshot) if build.real_proved => match accepted_and_frozen(dir, snapshot) {
+            Ok(accepted) => Some(accepted),
+            Err(error) => {
+                return write_error(
+                    output,
+                    global.json,
+                    EXIT_FAIL,
+                    Some(report),
+                    &format!("{error:#}"),
+                );
+            }
+        },
+        _ => None,
+    };
+    report.verification = verification(worker, mode, Some(&build), accepted);
     let results = match replay(&*staged, &manifest.sig, selected) {
         Ok(results) => results,
         Err(error) => {
@@ -213,23 +248,43 @@ fn compare(global: &Global, args: &CompareArgs, output: &mut impl Write) -> Resu
     })
 }
 
-// `clauses` says whether any accepted clause exists for a proved build to prove.
+// Whether any accepted clause exists for the proved build to prove. When one does, the
+// port must still install exactly the frozen clauses and nothing may have changed since
+// staging; otherwise this fails and nothing is reported proved.
+fn accepted_and_frozen(dir: &Path, snapshot: &str) -> Result<bool> {
+    ensure!(
+        prove::project_fingerprint(dir)? == snapshot,
+        "{CONTRACTS_FILE} or {WORKSPACE_DIR}/ changed during the build; nothing was proved"
+    );
+    let accepted = dir.join(CONTRACTS_FILE).exists()
+        && ContractSet::load(dir)?
+            .clauses
+            .iter()
+            .any(|clause| clause.status() != ClauseStatus::Candidate);
+    if accepted {
+        contract::verify_frozen(dir).context("the proved build cannot vouch for the contracts")?;
+    }
+    Ok(accepted)
+}
+
+// `build` is the harness build, if staging got that far; `accepted` says whether accepted,
+// frozen clauses exist for a successful real proved build to prove.
 fn verification(
     worker: WorkerKind,
     mode: BuildMode,
-    build: &BuildReport,
-    clauses: bool,
+    build: Option<&BuildReport>,
+    accepted: Option<bool>,
 ) -> Verification {
     if worker == WorkerKind::Fake {
-        Verification::Simulated
-    } else if mode != BuildMode::Proved {
-        Verification::Unproved
-    } else if build.success && build.real_proved && !clauses {
-        Verification::Built
-    } else if build.success && build.real_proved {
-        Verification::Proved
-    } else {
-        Verification::Failed
+        return Verification::Simulated;
+    }
+    if mode != BuildMode::Proved {
+        return Verification::Unproved;
+    }
+    match (build, accepted) {
+        (Some(build), Some(false)) if build.success && build.real_proved => Verification::Built,
+        (Some(build), Some(true)) if build.success && build.real_proved => Verification::Proved,
+        _ => Verification::Failed,
     }
 }
 
@@ -556,6 +611,72 @@ mod tests {
     }
 
     #[test]
+    fn an_unstageable_port_fails_with_a_report_and_contracts_are_read_only_when_needed() {
+        let temp = prepare("max");
+        let port = temp.path().join(WORKSPACE_DIR).join(PORT_LIB);
+        let honest = fs::read_to_string(&port).unwrap();
+        fs::write(
+            &port,
+            "pub fn max(x: u8, y: u8) -> u8\n    requires { x ≡ x\n{\n    x\n}\n",
+        )
+        .unwrap();
+        let (code, output) = invoke(temp.path(), &["--worker", "fake", "--json"]);
+        assert_eq!(code, EXIT_FAIL, "{output}");
+        let data: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(data["verification"], "simulated", "{output}");
+        assert_eq!(data["behavior"], "fail", "{output}");
+        assert!(
+            data["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("staging the workspace: "),
+            "{output}"
+        );
+
+        // Plain compare never needs the contracts, so a malformed file does not stop it.
+        fs::write(&port, honest).unwrap();
+        fs::write(temp.path().join(CONTRACTS_FILE), "[[clauses]\nnot toml").unwrap();
+        let (code, output) = invoke(temp.path(), &["--worker", "fake"]);
+        assert_eq!(code, EXIT_PASS, "{output}");
+    }
+
+    #[test]
+    fn a_proved_build_vouches_only_for_frozen_clauses_unchanged_since_staging() {
+        let project = crate::selftest::Project::max().unwrap();
+        let dir = project.path();
+        let before = prove::project_fingerprint(dir).unwrap();
+        // Nothing accepted: the build has nothing to prove.
+        assert!(!accepted_and_frozen(dir, &before).unwrap());
+
+        project.accept().unwrap();
+        let snapshot = prove::project_fingerprint(dir).unwrap();
+        assert!(accepted_and_frozen(dir, &snapshot).unwrap());
+        // Any change since staging means the build proved some other project.
+        let error = accepted_and_frozen(dir, &before).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("changed during the build"),
+            "{error:#}"
+        );
+
+        // Accepted clauses in contracts.toml that the port no longer carries prove nothing.
+        let port = dir.join(WORKSPACE_DIR).join(PORT_LIB);
+        let text = fs::read_to_string(&port).unwrap();
+        let stripped: String = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("ensures"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_ne!(stripped, text);
+        fs::write(&port, stripped).unwrap();
+        let snapshot = prove::project_fingerprint(dir).unwrap();
+        let error = accepted_and_frozen(dir, &snapshot).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("cannot vouch for the contracts"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn proved_status_requires_the_flag_and_a_successful_real_proved_build() {
         let mut build = BuildReport {
             success: true,
@@ -566,31 +687,45 @@ mod tests {
             checked: Some(Checked::Off),
             revision: None,
         };
+        let local = |mode, build: &BuildReport, accepted| {
+            verification(WorkerKind::Local, mode, Some(build), accepted)
+        };
         assert_eq!(
-            verification(WorkerKind::Local, BuildMode::Unproved, &build, true),
+            local(BuildMode::Unproved, &build, None),
             Verification::Unproved
         );
         assert_eq!(
-            verification(WorkerKind::Local, BuildMode::Proved, &build, true),
+            local(BuildMode::Proved, &build, Some(true)),
             Verification::Proved
         );
         assert_eq!(
-            verification(WorkerKind::Local, BuildMode::Proved, &build, false),
+            local(BuildMode::Proved, &build, Some(false)),
             Verification::Built
         );
+        // Accepted clauses that were never checked against the port prove nothing.
+        assert_eq!(local(BuildMode::Proved, &build, None), Verification::Failed);
         assert_eq!(
-            verification(WorkerKind::Fake, BuildMode::Proved, &build, true),
+            verification(WorkerKind::Local, BuildMode::Proved, None, None),
+            Verification::Failed
+        );
+        assert_eq!(
+            verification(
+                WorkerKind::Fake,
+                BuildMode::Proved,
+                Some(&build),
+                Some(true)
+            ),
             Verification::Simulated
         );
         build.real_proved = false;
         assert_eq!(
-            verification(WorkerKind::Local, BuildMode::Proved, &build, true),
+            local(BuildMode::Proved, &build, Some(true)),
             Verification::Failed
         );
         build.real_proved = true;
         build.success = false;
         assert_eq!(
-            verification(WorkerKind::Local, BuildMode::Proved, &build, true),
+            local(BuildMode::Proved, &build, Some(true)),
             Verification::Failed
         );
     }
