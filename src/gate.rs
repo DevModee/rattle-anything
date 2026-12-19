@@ -297,9 +297,9 @@ pub fn gate_with(
         BuildMode::Proved
     };
     let seed = HeldOutSeed::new(args);
-    let (held_out, build, drift) =
+    let (held_out, build, recheck) =
         check_held_out(dir, &manifest, &cases, args, seed, mode, toolchain)?;
-    let recording = check_recording(dir, &manifest, drift);
+    let recording = check_recording(dir, &manifest, recheck);
     let tables = check_tables(&cases, &inventory, &findings);
     let mut sources = check_sources(dir, &manifest, &inventory, &findings);
     let contracts = check_contracts(dir, &manifest, cases.as_deref().unwrap_or_default());
@@ -344,18 +344,31 @@ pub fn gate_with(
     })
 }
 
-// `drift` names the first recorded input on which the original now answers differently.
-fn check_recording(dir: &Path, manifest: &Manifest, drift: Option<String>) -> Check {
+/// What running the original again on the recorded inputs showed.
+enum Recheck {
+    /// It gave every recorded answer again.
+    Confirmed,
+    /// It now answers this recorded input differently.
+    Drift(String),
+    /// The recorded answers could not be checked, for this reason.
+    Unconfirmed(String),
+}
+
+fn check_recording(dir: &Path, manifest: &Manifest, recheck: Recheck) -> Check {
     const NAME: &str = "recording";
     match record::check_lock(dir, manifest) {
-        Ok(stale) if stale.is_empty() => match drift {
-            None => Check::pass(
+        Ok(stale) if stale.is_empty() => match recheck {
+            Recheck::Confirmed => Check::pass(
                 NAME,
                 "lock matches cases, original, signature, driver and seed",
             ),
-            Some(drift) => Check::fail(
+            Recheck::Drift(drift) => Check::fail(
                 NAME,
                 format!("the original no longer gives the recorded answer: {drift}"),
+            ),
+            Recheck::Unconfirmed(reason) => Check::fail(
+                NAME,
+                format!("the recorded answers could not be confirmed: {reason}"),
             ),
         },
         Ok(stale) => Check::fail(
@@ -384,7 +397,7 @@ fn check_held_out(
     seed: HeldOutSeed,
     mode: BuildMode,
     toolchain: &dyn Toolchain,
-) -> Result<(Check, Build, Option<String>)> {
+) -> Result<(Check, Build, Recheck)> {
     const NAME: &str = "held-out";
     // Every failure keeps the seed, so the run can be repeated.
     let repeat = format!("{seed}; repeat with --held-out-seed {}", seed.seed);
@@ -396,7 +409,7 @@ fn check_held_out(
             return Ok((
                 failed(format!("cannot read the recording: {error:#}")),
                 build,
-                None,
+                Recheck::Unconfirmed("the recording cannot be read".into()),
             ));
         }
     };
@@ -423,10 +436,11 @@ fn check_held_out(
     let expected = match drivers::evaluate(dir, manifest, &inputs) {
         Ok(expected) => expected,
         Err(error) => {
+            let reason = format!("the original failed when run again: {error:#}");
             return Ok((
                 failed(format!("the original failed: {error:#}")),
                 build,
-                None,
+                Recheck::Unconfirmed(reason),
             ));
         }
     };
@@ -435,14 +449,14 @@ fn check_held_out(
         .iter()
         .zip(&expected)
         .find(|(recorded, fresh)| recorded.outcome != fresh.outcome)
-        .map(|(recorded, fresh)| {
-            format!(
+        .map_or(Recheck::Confirmed, |(recorded, fresh)| {
+            Recheck::Drift(format!(
                 "{}({}): recorded {}, now {}",
                 recorded.func,
                 wire_args(&recorded.args),
                 outcome_text(&recorded.outcome),
                 outcome_text(&fresh.outcome)
-            )
+            ))
         });
 
     let fail = |stage: &str, error: anyhow::Error| -> Result<Check> {
@@ -1122,6 +1136,47 @@ mod tests {
             check(&report, "recording")
                 .detail
                 .contains("no longer gives the recorded answer"),
+            "{}",
+            text(&report)
+        );
+    }
+
+    #[test]
+    fn recording_fails_when_the_original_cannot_be_run_again() {
+        let project = accepted();
+        let dir = project.path();
+        let manifest = Manifest::load(dir).unwrap();
+        // The same answers as recorded, until a `crash` file appears beside the original.
+        let original = "import os\n\ndef max(x, y):\n    if os.path.exists(\"crash\"):\n        \
+                        os._exit(3)\n    return x if x > y else y\n";
+        fs::write(manifest.original_path(dir), original).unwrap();
+        let cases = read_cases(&dir.join(CASES_FILE)).unwrap();
+        let lock = manifest::Lock::load(dir).unwrap();
+        manifest::Lock::for_cases(
+            &cases,
+            original.as_bytes(),
+            &manifest.sig,
+            drivers::driver_bytes(manifest.lang),
+            lock.seed,
+        )
+        .unwrap()
+        .save(&dir.join(manifest::LOCK_FILE))
+        .unwrap();
+        let report = gate(dir, &args(true, Some(8)));
+        assert!(report.failed().is_empty(), "{}", text(&report));
+
+        fs::write(manifest.original_path(dir).with_file_name("crash"), "").unwrap();
+        let report = gate(dir, &args(true, Some(8)));
+        assert_eq!(
+            report.failed(),
+            ["recording", "held-out"],
+            "{}",
+            text(&report)
+        );
+        assert!(
+            check(&report, "recording")
+                .detail
+                .starts_with("the recorded answers could not be confirmed: the original failed"),
             "{}",
             text(&report)
         );
