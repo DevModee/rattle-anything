@@ -221,6 +221,37 @@ const fn worker_timeout() -> u64 {
     300
 }
 
+/// Longest accepted worker timeout, one day.
+pub const MAX_WORKER_TIMEOUT_S: u64 = 86_400;
+
+// Values reach ssh argv and remote shell commands, so only a small character set is allowed.
+fn check_host(host: &str) -> Result<()> {
+    ensure!(
+        !host.is_empty()
+            && !host.starts_with('-')
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_@".contains(&b)),
+        "worker host {host:?} must match [A-Za-z0-9._@-]+ and not start with '-'"
+    );
+    Ok(())
+}
+
+fn check_worker_path(field: &str, path: &Path) -> Result<()> {
+    let text = path
+        .to_str()
+        .with_context(|| format!("worker {field} {} is not UTF-8", path.display()))?;
+    ensure!(
+        text.starts_with('/')
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+            && !text.split('/').any(|segment| segment == ".."),
+        "worker {field} {text:?} must be absolute, match [A-Za-z0-9._/-]+ and hold no '..'"
+    );
+    Ok(())
+}
+
 impl WorkerConfig {
     /// Creates a worker configuration with the default timeout and proof mode.
     pub fn new(kind: WorkerKind) -> Self {
@@ -233,6 +264,31 @@ impl WorkerConfig {
             timeout_s: worker_timeout(),
             checked: Checked::default(),
         }
+    }
+
+    /// Checks field syntax, the fields an ssh worker needs, and the timeout range.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(host) = &self.host {
+            check_host(host)?;
+        }
+        if let Some(root) = &self.rattle_root {
+            check_worker_path("rattle_root", root)?;
+        }
+        if let Some(workdir) = &self.workdir {
+            check_worker_path("workdir", workdir)?;
+        }
+        if self.kind == WorkerKind::Ssh {
+            ensure!(
+                self.host.is_some() && self.rattle_root.is_some() && self.workdir.is_some(),
+                "an ssh worker needs host, rattle_root and workdir"
+            );
+        }
+        ensure!(
+            (1..=MAX_WORKER_TIMEOUT_S).contains(&self.timeout_s),
+            "worker timeout_s must be between 1 and {MAX_WORKER_TIMEOUT_S}, got {}",
+            self.timeout_s
+        );
+        Ok(())
     }
 }
 
@@ -355,7 +411,7 @@ fn resolve_worker(
         Some(name) => anyhow!("unknown worker {name:?}"),
         None => anyhow!("no [worker] configured in {MANIFEST_FILE} or ~/{USER_CONFIG}"),
     })?;
-    ensure!(config.timeout_s > 0, "worker timeout_s must be positive");
+    config.validate().context("invalid worker configuration")?;
     let (name, source) = match selection {
         Some((name, source)) => (name.to_owned(), source),
         None => (config.kind.as_str().to_owned(), file_source),
@@ -699,6 +755,72 @@ mod tests {
 
         fs::write(local_path, "[worker]\nkind = 'ssh'\nchecked = 'invalid'\n").unwrap();
         assert!(select(None, None).is_err());
+    }
+
+    #[test]
+    fn worker_config_is_validated_at_load() {
+        let ssh = "kind = 'ssh'\nhost = 'build@h.example-1'\nrattle_root = '/opt/rattle/rattle'\n\
+                   workdir = '/srv/builds_1'\n";
+        for (extra, valid) in [
+            ("", true),
+            ("timeout_s = 1\n", true),
+            ("timeout_s = 86400\n", true),
+            ("timeout_s = 0\n", false),
+            ("timeout_s = 86401\n", false),
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            fs::write(
+                project.path().join(MANIFEST_FILE),
+                format!("[worker]\n{ssh}{extra}"),
+            )
+            .unwrap();
+            assert_eq!(
+                resolve_worker(project.path(), None, None, None).is_ok(),
+                valid,
+                "{extra}"
+            );
+        }
+        for (field, value) in [
+            ("host", "-oProxyCommand=x"),
+            ("host", "a;b"),
+            ("host", "a b"),
+            ("host", "$(id)"),
+            ("host", ""),
+            ("rattle_root", "rattle"),
+            ("rattle_root", "./rattle"),
+            ("rattle_root", "/x/../y"),
+            ("rattle_root", "/x/.."),
+            ("rattle_root", "/x y"),
+            ("workdir", "srv/builds"),
+            ("workdir", "/srv/../etc"),
+            ("workdir", "/srv;rm"),
+            ("workdir", "/srv/$HOME"),
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let mut table: toml::Table = toml::from_str(ssh).unwrap();
+            table.insert(field.into(), value.into());
+            fs::write(
+                project.path().join(MANIFEST_FILE),
+                format!("[worker]\n{table}"),
+            )
+            .unwrap();
+            assert!(
+                resolve_worker(project.path(), None, None, None).is_err(),
+                "{field} = {value:?}"
+            );
+        }
+        for missing in ["host", "rattle_root", "workdir"] {
+            let mut table: toml::Table = toml::from_str(ssh).unwrap();
+            table.remove(missing);
+            let config: WorkerConfig = toml::from_str(&table.to_string()).unwrap();
+            assert!(config.validate().is_err(), "{missing}");
+        }
+        let mut local = WorkerConfig::new(WorkerKind::Local);
+        assert!(local.validate().is_ok());
+        local.workdir = Some("/srv/a..b".into());
+        assert!(local.validate().is_ok());
+        local.workdir = Some("relative".into());
+        assert!(local.validate().is_err());
     }
 
     #[test]
