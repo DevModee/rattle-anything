@@ -59,9 +59,10 @@ done
 printf 'tools\t%s\n' "${missing:- ok}"
 free=$(df -Pk -- "$workdir" 2>/dev/null | awk 'NR == 2 { print $4 }')
 printf 'disk\t%s\n' "$free"
-# Bazelisk picks the Bazel that Rattle's `.bazelversion` names when run in its folder.
+# Bazelisk picks the Bazel that Rattle's `.bazelversion` names when run in its folder; anywhere
+# else it would download the latest Bazel, so a missing folder runs nothing.
 if command -v bazel >/dev/null 2>&1; then
-    version=$(cd -- "${rattle_root:-.}" 2>/dev/null; bazel --version 2>/dev/null) || version=
+    version=$(cd -- "${rattle_root:-.}" 2>/dev/null && bazel --version 2>/dev/null) || version=
     printf 'bazel\t%s\n' "$version"
 else
     printf 'bazel\t\n'
@@ -813,6 +814,46 @@ timeout_s = 1
                 );
             }
         }
+    }
+
+    #[test]
+    fn bazel_runs_only_in_the_rattle_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let ran = temp.path().join("ran");
+        fs::write(
+            bin.join("bazel"),
+            format!("#!/bin/sh\npwd > '{}'\necho 'bazel 9.3.1'\n", ran.display()),
+        )
+        .unwrap();
+        fs::set_permissions(bin.join("bazel"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let mut config = WorkerConfig::new(WorkerKind::Local);
+        let bazel = |config: &WorkerConfig| {
+            let probe = capture(
+                Command::new("bash")
+                    .args(["-c", &probe_script(config)])
+                    .env("PATH", &path),
+                Duration::from_secs(20),
+                None,
+            );
+            worker_checks(probe, config, "local worker")
+                .into_iter()
+                .find(|check| check.name == "bazel")
+                .unwrap()
+        };
+        config.rattle_root = Some(temp.path().join("missing"));
+        assert!(!bazel(&config).ok);
+        assert!(!ran.exists(), "bazel ran outside the Rattle root");
+        let root = temp.path().canonicalize().unwrap().join("rattle");
+        fs::create_dir(&root).unwrap();
+        config.rattle_root = Some(root.clone());
+        assert!(bazel(&config).ok);
+        assert_eq!(
+            fs::read_to_string(&ran).unwrap().trim(),
+            root.to_str().unwrap()
+        );
     }
 
     #[test]
