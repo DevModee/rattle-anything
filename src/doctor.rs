@@ -90,7 +90,14 @@ pub fn run(global: &Global, _args: &DoctorArgs) -> Result<i32> {
         println!(
             "{}",
             serde_json::json!({
-                "worker": { "name": worker.name, "kind": config.kind, "source": worker.source.to_string() },
+                "worker": {
+                    "name": worker.name,
+                    "kind": config.kind,
+                    "source": worker.source.to_string(),
+                    "file": worker.file,
+                    "host": config.host,
+                    "rattle_root": config.rattle_root,
+                },
                 "checks": checks,
             })
         );

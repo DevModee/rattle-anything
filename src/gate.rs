@@ -140,7 +140,8 @@ impl GateReport {
         Ok(())
     }
 
-    /// Names the worker, and where its selection came from, on the verdict line.
+    /// Names the worker, how it was selected, the file that defined it, its backend and where
+    /// it builds, on the verdict line.
     pub fn name_worker(&mut self, worker: &ResolvedWorker) {
         if let Some(verdict) = self
             .checks
@@ -151,7 +152,7 @@ impl GateReport {
                 .detail
                 .split_once('\n')
                 .map_or((verdict.detail.as_str(), ""), |(first, rest)| (first, rest));
-            let mut detail = format!("{first}; worker {} (from {})", worker.name, worker.source);
+            let mut detail = format!("{first}; worker {} ({})", worker.name, worker.provenance());
             if !rest.is_empty() {
                 detail.push('\n');
                 detail.push_str(rest);
@@ -970,13 +971,24 @@ mod tests {
         let mut named = report.clone();
         named.name_worker(&ResolvedWorker {
             name: "box".into(),
-            source: manifest::WorkerSource::Project,
-            config: crate::manifest::WorkerConfig::new(WorkerKind::Local),
+            source: manifest::WorkerSource::Env,
+            file: Some(PathBuf::from(
+                "/home/me/.config/rattle-anything/config.toml",
+            )),
+            config: WorkerConfig {
+                host: Some("build@box".into()),
+                rattle_root: Some("/opt/rattle".into()),
+                ..WorkerConfig::new(WorkerKind::Ssh)
+            },
         });
+        let verdict = &check(&named, "verdict").detail;
         assert!(
-            check(&named, "verdict")
-                .detail
-                .ends_with("; worker box (from rattle-anything.toml)")
+            verdict.ends_with(
+                "; worker box (from RATTLE_ANYTHING_WORKER; defined in \
+                 /home/me/.config/rattle-anything/config.toml; kind ssh, host build@box, \
+                 rattle_root /opt/rattle)"
+            ),
+            "{verdict}"
         );
 
         let report = gate_with(
