@@ -8,6 +8,7 @@ pub mod domain;
 pub mod drivers;
 pub mod gate;
 pub mod infer;
+pub mod lexer;
 pub mod literals;
 pub mod manifest;
 pub mod model;
