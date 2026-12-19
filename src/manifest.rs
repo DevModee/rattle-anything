@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -155,6 +155,15 @@ pub enum WorkerKind {
 }
 
 impl WorkerKind {
+    /// Returns the backend name used in configuration.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::Local => "local",
+            Self::Fake => "fake",
+        }
+    }
+
     fn from_name(name: &str) -> Option<Self> {
         match name {
             "ssh" => Some(Self::Ssh),
@@ -256,44 +265,106 @@ impl WorkerTables {
     }
 }
 
-/// Resolves a worker from the environment, CLI, project, or user configuration.
+/// The step of worker resolution that decided which worker is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerSource {
+    /// The `--worker` flag.
+    Flag,
+    /// The `RATTLE_ANYTHING_WORKER` environment variable.
+    Env,
+    /// The project's `rattle-anything.toml` `[worker]` table.
+    Project,
+    /// The user's `~/.config/rattle-anything/config.toml` `[worker]` table.
+    User,
+}
+
+impl fmt::Display for WorkerSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Flag => f.write_str("--worker"),
+            Self::Env => f.write_str(WORKER_ENV),
+            Self::Project => f.write_str(MANIFEST_FILE),
+            Self::User => write!(f, "~/{USER_CONFIG}"),
+        }
+    }
+}
+
+/// A selected worker with the name and source to report to the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedWorker {
+    /// Selected profile or backend name; the backend name for a default `[worker]`.
+    pub name: String,
+    /// The resolution step that chose this worker.
+    pub source: WorkerSource,
+    /// The worker's configuration.
+    pub config: WorkerConfig,
+}
+
+impl fmt::Display for ResolvedWorker {
+    /// Formats as `worker: NAME (from SOURCE)`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "worker: {} (from {})", self.name, self.source)
+    }
+}
+
+/// Resolves a worker from the CLI, environment, project, or user configuration.
 ///
-/// `RATTLE_ANYTHING_WORKER` takes priority over the CLI selection. Project configuration
-/// takes priority over user configuration. Named profiles live under `[workers.NAME]`.
-/// A backend name may select a matching default worker or use that backend's defaults.
-pub fn load_worker(dir: &Path, requested: Option<&str>) -> Result<WorkerConfig> {
-    let override_name = match env::var(WORKER_ENV) {
+/// Precedence: the `--worker` flag, then `RATTLE_ANYTHING_WORKER` (empty counts as unset),
+/// then the project's `[worker]`, then the user's `[worker]`. A name selects a `[workers.NAME]`
+/// profile from the project, then the user file; a backend name may instead select a matching
+/// default `[worker]` or that backend's defaults.
+pub fn load_worker(dir: &Path, flag: Option<&str>) -> Result<ResolvedWorker> {
+    let env_value = match env::var(WORKER_ENV) {
         Ok(name) => Some(name),
         Err(env::VarError::NotPresent) => None,
         Err(error) => return Err(error).context(WORKER_ENV),
     };
     let home = env::var_os("HOME").map(PathBuf::from);
-    resolve_worker(dir, home.as_deref(), requested, override_name.as_deref())
+    resolve_worker(dir, home.as_deref(), flag, env_value.as_deref())
 }
 
 fn resolve_worker(
     dir: &Path,
     home: Option<&Path>,
-    requested: Option<&str>,
-    override_name: Option<&str>,
-) -> Result<WorkerConfig> {
-    let name = override_name.or(requested);
-    ensure!(name != Some(""), "worker selection is empty");
-    let mut worker = WorkerTables::load(&dir.join(MANIFEST_FILE))?.select(name);
-    if worker.is_none()
+    flag: Option<&str>,
+    env_value: Option<&str>,
+) -> Result<ResolvedWorker> {
+    ensure!(flag != Some(""), "--worker is empty");
+    let selection = match (flag, env_value.filter(|value| !value.is_empty())) {
+        (Some(name), _) => Some((name, WorkerSource::Flag)),
+        (None, Some(name)) => Some((name, WorkerSource::Env)),
+        (None, None) => None,
+    };
+    let name = selection.map(|(name, _)| name);
+    let mut found = WorkerTables::load(&dir.join(MANIFEST_FILE))?
+        .select(name)
+        .map(|config| (config, WorkerSource::Project));
+    if found.is_none()
         && let Some(home) = home
     {
-        worker = WorkerTables::load(&home.join(USER_CONFIG))?.select(name);
+        found = WorkerTables::load(&home.join(USER_CONFIG))?
+            .select(name)
+            .map(|config| (config, WorkerSource::User));
     }
-    if worker.is_none() {
-        worker = name.and_then(WorkerKind::from_name).map(WorkerConfig::new);
+    if found.is_none() {
+        found = name
+            .and_then(WorkerKind::from_name)
+            .map(|kind| (WorkerConfig::new(kind), WorkerSource::Project));
     }
-    let worker = worker.ok_or_else(|| match name {
+    let (config, file_source) = found.ok_or_else(|| match name {
         Some(name) => anyhow!("unknown worker {name:?}"),
         None => anyhow!("no [worker] configured in {MANIFEST_FILE} or ~/{USER_CONFIG}"),
     })?;
-    ensure!(worker.timeout_s > 0, "worker timeout_s must be positive");
-    Ok(worker)
+    ensure!(config.timeout_s > 0, "worker timeout_s must be positive");
+    let (name, source) = match selection {
+        Some((name, source)) => (name.to_owned(), source),
+        None => (config.kind.as_str().to_owned(), file_source),
+    };
+    Ok(ResolvedWorker {
+        name,
+        source,
+        config,
+    })
 }
 
 /// Raw SHA-256 rendered as lowercase hexadecimal.
@@ -571,7 +642,9 @@ mod tests {
             "[worker]\nkind = 'local'\n[workers.fast]\nkind = 'local'\ntimeout_s = 19\n",
         )
         .unwrap();
-        let select = |cli, env| resolve_worker(project.path(), Some(home.path()), cli, env);
+        let select = |flag, env| {
+            resolve_worker(project.path(), Some(home.path()), flag, env).map(|w| w.config)
+        };
         assert_eq!(
             select(None, None).unwrap(),
             WorkerConfig::new(WorkerKind::Local)
@@ -613,12 +686,12 @@ mod tests {
             select(Some("fast"), None).unwrap(),
             WorkerConfig::new(WorkerKind::Fake)
         );
-        assert_eq!(select(Some("fast"), Some("ssh")).unwrap(), worker);
+        assert_eq!(select(Some("ssh"), Some("fast")).unwrap(), worker);
         assert_eq!(
-            select(Some("ssh"), Some("fake")).unwrap(),
+            select(Some("fake"), Some("ssh")).unwrap(),
             WorkerConfig::new(WorkerKind::Fake)
         );
-        assert!(select(Some("local"), Some("unknown")).is_err());
+        assert!(select(Some("unknown"), Some("local")).is_err());
         assert_eq!(
             select(Some("local"), None).unwrap(),
             WorkerConfig::new(WorkerKind::Local)
@@ -626,6 +699,59 @@ mod tests {
 
         fs::write(local_path, "[worker]\nkind = 'ssh'\nchecked = 'invalid'\n").unwrap();
         assert!(select(None, None).is_err());
+    }
+
+    #[test]
+    fn worker_precedence_steps_and_sources() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_path = home.path().join(USER_CONFIG);
+        fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        let resolve = |flag, env| resolve_worker(project.path(), Some(home.path()), flag, env);
+        let shown = |flag, env| resolve(flag, env).unwrap().to_string();
+
+        assert!(resolve(None, None).is_err());
+        assert!(resolve(None, Some("")).is_err());
+        assert!(resolve(Some(""), Some("fake")).is_err());
+
+        fs::write(
+            &user_path,
+            "[worker]\nkind = 'local'\n[workers.u]\nkind = 'fake'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            shown(None, None),
+            "worker: local (from ~/.config/rattle-anything/config.toml)"
+        );
+        assert_eq!(resolve(None, None).unwrap().source, WorkerSource::User);
+
+        fs::write(
+            project.path().join(MANIFEST_FILE),
+            "[worker]\nkind = 'fake'\n[workers.p]\nkind = 'local'\ntimeout_s = 5\n",
+        )
+        .unwrap();
+        let project_default = resolve(None, None).unwrap();
+        assert_eq!(project_default.source, WorkerSource::Project);
+        assert_eq!(project_default.config, WorkerConfig::new(WorkerKind::Fake));
+        assert_eq!(
+            shown(None, None),
+            "worker: fake (from rattle-anything.toml)"
+        );
+        assert_eq!(shown(None, Some("")), shown(None, None));
+
+        let from_env = resolve(None, Some("p")).unwrap();
+        assert_eq!(from_env.source, WorkerSource::Env);
+        assert_eq!(from_env.config.timeout_s, 5);
+        assert_eq!(
+            shown(None, Some("u")),
+            "worker: u (from RATTLE_ANYTHING_WORKER)"
+        );
+
+        let from_flag = resolve(Some("u"), Some("p")).unwrap();
+        assert_eq!(from_flag.source, WorkerSource::Flag);
+        assert_eq!(from_flag.config, WorkerConfig::new(WorkerKind::Fake));
+        assert_eq!(shown(Some("p"), Some("u")), "worker: p (from --worker)");
+        assert_eq!(shown(Some("p"), Some("")), "worker: p (from --worker)");
     }
 
     #[test]
