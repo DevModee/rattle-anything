@@ -425,19 +425,88 @@ pub enum ClauseStatus {
     Proved,
 }
 
+/// Evidence that a full proved build of the current contract succeeded on a real worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvedBuild {
+    build: String,
+}
+
+impl ProvedBuild {
+    /// Wraps the identifier of a real-worker proved build.
+    ///
+    /// Only the real-worker verdict path may call this; simulated and trial builds must not.
+    pub fn real_worker(build: impl Into<String>) -> Result<Self> {
+        let build = build.into();
+        ensure!(!build.trim().is_empty(), "proved build id is empty");
+        Ok(Self { build })
+    }
+}
+
+/// The clause digest and build that justify a `proved` status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Proof {
+    digest: String,
+    build: String,
+}
+
 /// A named requires or ensures clause and its recording evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ClauseFields")]
 pub struct Clause {
     /// Stable identifier used by `accept`.
     pub id: String,
-    /// Whether the clause constrains inputs or results.
-    pub kind: ClauseKind,
-    /// Predicate text inside the clause braces.
-    pub text: String,
+    kind: ClauseKind,
+    text: String,
     /// Number of supporting cases, or None for an opaque hand-written clause.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub support: Option<usize>,
     status: ClauseStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proof: Option<Proof>,
+}
+
+#[derive(Deserialize)]
+struct ClauseFields {
+    id: String,
+    kind: ClauseKind,
+    text: String,
+    #[serde(default)]
+    support: Option<usize>,
+    status: ClauseStatus,
+    #[serde(default)]
+    proof: Option<Proof>,
+}
+
+impl TryFrom<ClauseFields> for Clause {
+    type Error = anyhow::Error;
+
+    // A `proved` status survives only with a proof whose digest matches the clause.
+    fn try_from(fields: ClauseFields) -> Result<Self> {
+        let digest = clause_digest(fields.kind, &fields.text);
+        let proof = fields
+            .proof
+            .filter(|proof| fields.status == ClauseStatus::Proved && proof.digest == digest);
+        let status = match (fields.status, &proof) {
+            (ClauseStatus::Proved, None) => ClauseStatus::Accepted,
+            (status, _) => status,
+        };
+        Ok(Self {
+            id: fields.id,
+            kind: fields.kind,
+            text: fields.text,
+            support: fields.support,
+            status,
+            proof,
+        })
+    }
+}
+
+fn clause_digest(kind: ClauseKind, text: &str) -> String {
+    let kind = match kind {
+        ClauseKind::Requires => "requires",
+        ClauseKind::Ensures => "ensures",
+    };
+    crate::manifest::sha256(format!("{kind}\n{text}").as_bytes())
 }
 
 impl Clause {
@@ -454,7 +523,18 @@ impl Clause {
             text: text.into(),
             support: Some(support),
             status: ClauseStatus::Candidate,
+            proof: None,
         }
+    }
+
+    /// Whether the clause constrains inputs or results.
+    pub fn kind(&self) -> ClauseKind {
+        self.kind
+    }
+
+    /// Predicate text inside the clause braces.
+    pub fn text(&self) -> &str {
+        &self.text
     }
 
     /// Returns the clause's current lifecycle state.
@@ -469,24 +549,62 @@ impl Clause {
         }
     }
 
-    /// Marks an accepted clause proved after a full proved build on a real worker.
-    pub fn mark_proved(&mut self) -> Result<()> {
+    /// Marks an accepted clause proved by a full proved build on a real worker.
+    pub fn mark_proved(&mut self, build: &ProvedBuild) -> Result<()> {
         ensure!(
             self.status != ClauseStatus::Candidate,
             "clause {:?} must be accepted before it can be marked proved",
             self.id
         );
         self.status = ClauseStatus::Proved;
+        self.proof = Some(Proof {
+            digest: clause_digest(self.kind, &self.text),
+            build: build.build.clone(),
+        });
         Ok(())
+    }
+
+    /// Returns a proved clause to accepted, e.g. after a later proved build fails.
+    pub fn demote(&mut self) {
+        if self.status == ClauseStatus::Proved {
+            self.status = ClauseStatus::Accepted;
+        }
+        self.proof = None;
     }
 }
 
 /// The ordered set stored as `contracts.toml`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ContractSetFields")]
 pub struct ContractSet {
     /// Clauses in their deterministic emission order.
     #[serde(default)]
     pub clauses: Vec<Clause>,
+}
+
+#[derive(Deserialize)]
+struct ContractSetFields {
+    #[serde(default)]
+    clauses: Vec<Clause>,
+}
+
+impl TryFrom<ContractSetFields> for ContractSet {
+    type Error = anyhow::Error;
+
+    fn try_from(fields: ContractSetFields) -> Result<Self> {
+        for (index, clause) in fields.clauses.iter().enumerate() {
+            ensure!(
+                !fields.clauses[..index]
+                    .iter()
+                    .any(|other| other.id == clause.id),
+                "duplicate clause id {:?}",
+                clause.id
+            );
+        }
+        Ok(Self {
+            clauses: fields.clauses,
+        })
+    }
 }
 
 impl ContractSet {
@@ -696,7 +814,8 @@ mod tests {
     fn contracts_toml_preserves_lifecycle_and_evidence() {
         let mut clause = Clause::candidate("max", ClauseKind::Ensures, "result ≡ max x y", 256);
         let temp = tempfile::tempdir().unwrap();
-        assert!(clause.mark_proved().is_err());
+        let build = ProvedBuild::real_worker("build-1").unwrap();
+        assert!(clause.mark_proved(&build).is_err());
         for status in [
             ClauseStatus::Candidate,
             ClauseStatus::Accepted,
@@ -712,10 +831,10 @@ mod tests {
             assert_eq!(ContractSet::load(temp.path()).unwrap(), set);
             match status {
                 ClauseStatus::Candidate => clause.accept(),
-                ClauseStatus::Accepted => clause.mark_proved().unwrap(),
+                ClauseStatus::Accepted => clause.mark_proved(&build).unwrap(),
                 ClauseStatus::Proved => {
                     clause.accept();
-                    clause.mark_proved().unwrap();
+                    clause.mark_proved(&build).unwrap();
                     assert_eq!(clause.status(), ClauseStatus::Proved);
                 }
             }
@@ -725,5 +844,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(opaque.clauses[0].support, None);
+    }
+
+    #[test]
+    fn proved_status_needs_matching_evidence() {
+        let forged: ContractSet = toml::from_str(
+            "[[clauses]]\nid = 'a'\nkind = 'requires'\ntext = '0 ≡ 1'\nstatus = 'proved'\n",
+        )
+        .unwrap();
+        assert_eq!(forged.clauses[0].status(), ClauseStatus::Accepted);
+        assert!(!toml::to_string(&forged).unwrap().contains("proved"));
+
+        let mut clause = Clause::candidate("max", ClauseKind::Ensures, "result ≡ max x y", 256);
+        clause.accept();
+        clause
+            .mark_proved(&ProvedBuild::real_worker("build-1").unwrap())
+            .unwrap();
+        let text = toml::to_string(&ContractSet {
+            clauses: vec![clause.clone()],
+        })
+        .unwrap();
+        let edited: ContractSet =
+            toml::from_str(&text.replace("result ≡ max x y", "result ≡ min x y")).unwrap();
+        assert_eq!(edited.clauses[0].status(), ClauseStatus::Accepted);
+        let rekinded: ContractSet =
+            toml::from_str(&text.replace("\"ensures\"", "\"requires\"")).unwrap();
+        assert_eq!(rekinded.clauses[0].status(), ClauseStatus::Accepted);
+
+        clause.demote();
+        assert_eq!(clause.status(), ClauseStatus::Accepted);
+        assert!(!toml::to_string(&clause).unwrap().contains("build-1"));
+        assert!(ProvedBuild::real_worker(" ").is_err());
+
+        let duplicate = toml::from_str::<ContractSet>(
+            "[[clauses]]\nid = 'a'\nkind = 'requires'\ntext = 'y ≢ 0'\nstatus = 'accepted'\n\
+             [[clauses]]\nid = 'a'\nkind = 'ensures'\ntext = 'x ≤ result'\nstatus = 'accepted'\n",
+        );
+        assert!(duplicate.is_err());
     }
 }
