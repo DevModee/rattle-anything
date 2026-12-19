@@ -184,8 +184,17 @@ fn run_to(json: bool, only: Option<&str>, output: &mut impl Write) -> Result<i32
     let outcomes = match run_scenarios(only) {
         Ok(outcomes) => outcomes,
         Err(error) => {
-            eprintln!("error: preparing the selftest: {error:#}");
-            writeln!(output, "{SIMULATED}\n{NOT_PROVED}")?;
+            let message = format!("preparing the selftest: {error:#}");
+            if json {
+                writeln!(
+                    output,
+                    "{}",
+                    json!({ "error": message, "honesty": [SIMULATED, NOT_PROVED] })
+                )?;
+            } else {
+                eprintln!("error: {message}");
+                writeln!(output, "{SIMULATED}\n{NOT_PROVED}")?;
+            }
             return Ok(EXIT_FAIL);
         }
     };
