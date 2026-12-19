@@ -469,6 +469,29 @@ mod tests {
     }
 
     #[test]
+    fn init_rejects_reserved_function_names() {
+        for func in ["result", "fn", "self", "true"] {
+            let temp = tempfile::tempdir().unwrap();
+            let cli = Cli::try_parse_from([
+                "rattle-anything",
+                "init",
+                temp.path().to_str().unwrap(),
+                "--lang",
+                "python",
+                "--file",
+                "o.py",
+                "--fn",
+                func,
+                "--sig",
+                "(x: u8, y: u8) -> u8",
+            ])
+            .unwrap();
+            assert!(dispatch(&cli).is_err(), "{func}");
+            assert!(!temp.path().join(MANIFEST_FILE).exists(), "{func}");
+        }
+    }
+
+    #[test]
     fn worker_file_fields_and_precedence() {
         let project = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();

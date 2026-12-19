@@ -160,9 +160,24 @@ impl Sig {
     }
 }
 
+// Rust and Rattle keywords, literals, and the `ensures` result binder.
+const RESERVED_NAMES: &[&str] = &[
+    "Self", "abstract", "as", "async", "await", "become", "box", "break", "const", "continue",
+    "crate", "do", "dyn", "else", "ensures", "enum", "extern", "false", "final", "fn", "for",
+    "gen", "if", "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override",
+    "priv", "pub", "ref", "requires", "result", "return", "self", "static", "struct", "super",
+    "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use", "virtual", "where",
+    "while", "yield",
+];
+
+// Prelude functions used by generated clauses; a parameter must not shadow them.
+const PRELUDE_NAMES: &[&str] = &["max", "min"];
+
+/// Accepts a function name usable in generated Rust and Rattle code.
 pub(crate) fn is_identifier(name: &str) -> bool {
     let mut bytes = name.bytes();
     name != "_"
+        && !RESERVED_NAMES.contains(&name)
         && bytes
             .next()
             .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
@@ -189,7 +204,10 @@ impl FromStr for Sig {
                 .split_once(':')
                 .context("expected a named parameter 'name: type'")?;
             let name = name.trim();
-            ensure!(is_identifier(name), "invalid parameter name {name:?}");
+            ensure!(
+                is_identifier(name) && !PRELUDE_NAMES.contains(&name),
+                "invalid parameter name {name:?}"
+            );
             ensure!(
                 !parsed.iter().any(|param| param.name == name),
                 "duplicate parameter name {name:?}"
@@ -532,6 +550,13 @@ mod tests {
             "(x: Vec<u8>) -> u8",
             "(x: u8) -> [u8; 1]",
             "(x: String) -> u8",
+            "(result: u8) -> u8",
+            "(max: u8, y: u8) -> u8",
+            "(x: u8, min: u8) -> u8",
+            "(fn: u8) -> u8",
+            "(self: u8) -> u8",
+            "(true: bool) -> bool",
+            "(false: bool) -> bool",
         ] {
             assert!(source.parse::<Sig>().is_err(), "{source}");
         }
