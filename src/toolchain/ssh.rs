@@ -9,8 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    BAZEL_UNAVAILABLE, BuildMode, BuildReport, PortOutcome, Runtime, Staged, TempDir, Toolchain,
-    WorkerUnavailable, capture, nonce, replay, snapshot,
+    BAZEL_UNAVAILABLE, BuildMode, BuildReport, DISK_CACHE, PortOutcome, Runtime, Staged, TempDir,
+    Toolchain, WorkerUnavailable, capture, nonce, replay, snapshot,
 };
 use crate::manifest::{WorkerConfig, WorkerKind, sha256};
 use crate::model::ScalarType;
@@ -163,6 +163,11 @@ rm -- "$archive"
 chmod -R a-w "$dir/source"
 trap - EXIT"#;
 
+// Removes the read-only stage directory unless it was replaced by a link elsewhere.
+const REMOVE_STAGE: &str = r#"test "$(realpath -- "$dir")" = "$dir" || exit 0
+chmod -R u+w "$dir"
+rm -rf -- "$dir""#;
+
 const CHECK_STAGED: &str = r#"test "$(realpath -- "$dir")" = "$dir"
 test -d "$dir/source" && test "$(realpath -- "$dir/source")" = "$dir/source" || exit 125
 test -d "$dir/build" && test "$(realpath -- "$dir/build")" = "$dir/build" || exit 125
@@ -208,8 +213,13 @@ impl SshPlan {
             .collect::<Vec<_>>()
             .join(" ");
         Ok(self.argv(&format!(
-            "cd -- \"$dir/source\"\ncommand -v bazel >/dev/null 2>&1 || {{ echo 'bazel is missing' >&2; exit {BAZEL_UNAVAILABLE}; }}\nexec bazel --batch --output_base=\"$dir/build/bazel-output\" {verb} --symlink_prefix=\"$dir/build/bazel-\" {args}"
+            "cd -- \"$dir/source\"\ncommand -v bazel >/dev/null 2>&1 || {{ echo 'bazel is missing' >&2; exit {BAZEL_UNAVAILABLE}; }}\nexec bazel --batch --output_base=\"$dir/build/bazel-output\" {verb} --disk_cache=\"${{base%/}}/{DISK_CACHE}\" --symlink_prefix=\"$dir/build/bazel-\" {args}"
         ), true))
+    }
+
+    /// Returns argv that deletes the stage directory; the shared disk cache stays.
+    pub fn remove_argv(&self) -> Vec<OsString> {
+        self.argv(REMOVE_STAGE, false)
     }
 
     /// Returns argv for the requested build's harness, or none for a trial.
@@ -314,6 +324,12 @@ impl Staged for SshStage {
             .context("build a runnable harness first")?;
         let timeout = self.plan.connection.timeout + Duration::from_secs(1);
         replay(|| command(&argv), lines, result, timeout, Runtime::Ssh)
+    }
+}
+
+impl Drop for SshStage {
+    fn drop(&mut self) {
+        let _ = self.plan.connection.capture(&self.plan.remove_argv(), None);
     }
 }
 
@@ -430,6 +446,10 @@ mod tests {
             "{bazel}"
         );
         assert!(
+            bazel.contains("--disk_cache=\"${base%/}/rattle-anything-disk-cache\""),
+            "{bazel}"
+        );
+        assert!(
             planned_script(&first.build_argv(&BuildMode::Unproved).unwrap())
                 .contains("//harness:harness.fast")
         );
@@ -530,12 +550,12 @@ mod tests {
             fs::metadata(&source).unwrap().permissions().mode() & 0o222,
             0
         );
-        let output = Command::new("chmod")
-            .args(["-R", "u+w"])
-            .arg(&source)
-            .output()
-            .unwrap();
-        assert!(output.status.success());
+        let remote_dir = good.remote_dir.clone();
+        drop(SshStage {
+            plan: good,
+            mode: None,
+        });
+        assert!(!remote_dir.exists());
 
         let corrupted = ssh.plan(&workspace).unwrap();
         let output = corrupted

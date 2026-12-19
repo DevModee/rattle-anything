@@ -97,6 +97,8 @@ impl std::fmt::Display for WorkerUnavailable {
 impl std::error::Error for WorkerUnavailable {}
 
 const BAZEL_UNAVAILABLE: i32 = 125;
+/// Bazel disk cache shared by every stage under a worker's workdir.
+const DISK_CACHE: &str = "rattle-anything-disk-cache";
 const PORT: &str = "port/src/lib.rt";
 const GUARD: &str = "guard/src/lib.rt";
 const HARNESS: &str = "harness/src/main.rs";
@@ -217,9 +219,15 @@ impl Toolchain for Local {
         snapshot(workspace, &stage.path.join("source"), root)?;
         let output = stage.path.join("build");
         fs::create_dir(&output)?;
+        let disk_cache = stage
+            .path
+            .parent()
+            .expect("stage directory has a parent")
+            .join(DISK_CACHE);
         Ok(Box::new(LocalStage {
             stage,
             output,
+            disk_cache,
             timeout: Duration::from_secs(self.config.timeout_s),
             checked: self.config.checked,
             binary: None,
@@ -230,6 +238,7 @@ impl Toolchain for Local {
 struct LocalStage {
     stage: TempDir,
     output: PathBuf,
+    disk_cache: PathBuf,
     timeout: Duration,
     checked: Checked,
     binary: Option<PathBuf>,
@@ -247,6 +256,7 @@ impl Staged for LocalStage {
                 self.output.display()
             ))
             .arg(verb)
+            .arg(format!("--disk_cache={}", self.disk_cache.display()))
             .arg(format!("--symlink_prefix={}/bazel-", self.output.display()))
             .args(args)
             .current_dir(self.stage.path.join("source"));
