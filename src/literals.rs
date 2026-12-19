@@ -1,1 +1,695 @@
-//! Placeholder: filled in by a later work item.
+// Adapted from rust-anything src/gate.rs (MIT, Copyright (c) 2026 Erkam Yaman). See THIRD_PARTY_NOTICES.md.
+//! Source checks for literal answer tables and forbidden access to recordings.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use crate::model::{CASES_FILE, Case, OriginalOutcome, Value};
+
+const PAIR_LIMIT: usize = 3;
+const RUN_LENGTH: usize = 8;
+type Pair = (Vec<Value>, Value);
+type Run = [Value; RUN_LENGTH];
+
+/// The gate check to which a finding belongs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindingKind {
+    /// A table of recorded pairs or results for the gate's `tables` check.
+    Table,
+    /// A forbidden token or recording mention for the gate's `sources` check.
+    Forbidden,
+}
+
+/// One piece of evidence from the port's sources.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub kind: FindingKind,
+    /// The port path as supplied to the scanner.
+    pub file: PathBuf,
+    /// The one-based line where the evidence starts.
+    pub line: usize,
+    /// The literal pairs, result sequence, token, or filename that triggered the finding.
+    pub evidence: String,
+}
+
+/// Scans the provided port files using one function's validated cases in recording order.
+///
+/// Three distinct literal argument/result pairs across the port produce a table finding.
+/// Explicit pairs in the original (such as dictionary entries, tuple rows, or match arms)
+/// only exempt the identical pairs. A run of eight successful results in recording order
+/// also produces a finding when the same run occurs in an array or as match-arm results.
+/// An error breaks a recorded run.
+///
+/// Pass the recording's basename as `recording_name`. The default name is always checked
+/// as well. Comments are ignored. Strings are opaque to token and table checks, but their
+/// text is still checked for recording names. The caller handles file discovery and I/O.
+pub fn scan<P: AsRef<Path>, T: AsRef<str>>(
+    sources: &[(P, T)],
+    cases: &[Case],
+    original: &str,
+    recording_name: &str,
+) -> Vec<Finding> {
+    let recorded_pairs: HashSet<_> = cases
+        .iter()
+        .filter_map(|case| Some((case.args.as_slice(), recorded_result(case)?)))
+        .collect();
+    let recorded_runs: HashSet<_> = cases
+        .windows(RUN_LENGTH)
+        .filter_map(|window| result_run(window, recorded_result))
+        .collect();
+    let original = tokens(original, true);
+    let mut original_pairs: HashSet<_> = python_cases(&original).collect();
+    visit_tables(&original, |opening, entries| {
+        original_pairs.extend(
+            entries
+                .iter()
+                .filter_map(|entry| pair(entry, opening, true)),
+        );
+    });
+
+    let mut findings = Vec::new();
+    let mut pair_hits = Vec::new();
+    let mut seen_pairs = HashSet::new();
+    for (file, source) in sources {
+        let file = file.as_ref();
+        let source = source.as_ref();
+        let tokens = tokens(source, false);
+        let start = findings.len();
+        forbidden(file, source, &tokens, recording_name, &mut findings);
+        visit_tables(&tokens, |opening, entries| {
+            if pair_hits.len() < PAIR_LIMIT {
+                for entry in entries {
+                    let Some(pair) = pair(entry, opening, false) else {
+                        continue;
+                    };
+                    let (args, result) = &pair;
+                    if recorded_pairs.contains(&(args.as_slice(), *result))
+                        && !original_pairs.contains(&pair)
+                        && seen_pairs.insert(pair.clone())
+                    {
+                        pair_hits.push((
+                            file,
+                            entry[0].line,
+                            format!("({}) => {result}", values(args)),
+                        ));
+                        if pair_hits.len() == PAIR_LIMIT {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !recorded_runs.is_empty()
+                && let Some((line, run)) = entries.windows(RUN_LENGTH).find_map(|window| {
+                    let run = result_run(window, |entry| match opening {
+                        "[" => scalar(entry),
+                        "{" => mapping(entry, false).map(|(_, value)| value),
+                        _ => None,
+                    })?;
+                    recorded_runs
+                        .contains(&run)
+                        .then_some((window[0][0].line, run))
+                })
+            {
+                findings.push(Finding {
+                    kind: FindingKind::Table,
+                    file: file.to_owned(),
+                    line,
+                    evidence: format!("eight consecutive recorded results: {}", values(&run)),
+                });
+            }
+        });
+        findings[start..].sort_by_key(|finding| finding.line);
+    }
+    if let [(file, line, _), _, _] = pair_hits.as_slice() {
+        let sites: Vec<_> = pair_hits
+            .iter()
+            .map(|(file, line, pair)| format!("{}:{line}: {pair}", file.display()))
+            .collect();
+        findings.push(Finding {
+            kind: FindingKind::Table,
+            file: file.to_path_buf(),
+            line: *line,
+            evidence: format!("three recorded pairs: {}", sites.join(", ")),
+        });
+    }
+    findings
+}
+
+fn recorded_result(case: &Case) -> Option<Value> {
+    match case.outcome {
+        OriginalOutcome::Ok(value) => Some(value),
+        OriginalOutcome::Error(_) => None,
+    }
+}
+
+fn result_run<T>(entries: &[T], result: impl Fn(&T) -> Option<Value>) -> Option<Run> {
+    let mut run = [Value::UInt(0); RUN_LENGTH];
+    for (slot, entry) in run.iter_mut().zip(entries) {
+        *slot = result(entry)?;
+    }
+    Some(run)
+}
+
+fn values(values: &[Value]) -> String {
+    values
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn forbidden(
+    file: &Path,
+    source: &str,
+    tokens: &[Token<'_>],
+    recording_name: &str,
+    findings: &mut Vec<Finding>,
+) {
+    let mut add = |line, evidence: &str| {
+        findings.push(Finding {
+            kind: FindingKind::Forbidden,
+            file: file.to_owned(),
+            line,
+            evidence: evidence.to_owned(),
+        });
+    };
+    for (index, token) in tokens.iter().enumerate() {
+        match token.text {
+            "unsafe" | "extern" => add(token.line, token.text),
+            "include_str" | "r#include_str"
+                if tokens.get(index + 1).is_some_and(|t| t.text == "!") =>
+            {
+                add(token.line, "include_str!");
+            }
+            _ => {}
+        }
+    }
+    let custom_name = Some(recording_name).filter(|&name| !name.is_empty() && name != CASES_FILE);
+    for name in std::iter::once(CASES_FILE).chain(custom_name) {
+        let mut visible = tokens.iter().peekable();
+        for (offset, _) in source.match_indices(name) {
+            while visible
+                .peek()
+                .is_some_and(|token| token.offset + token.text.len() <= offset)
+            {
+                visible.next();
+            }
+            if let Some(token) = visible.peek()
+                && token.offset <= offset
+            {
+                let newlines = source[token.offset..offset]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count();
+                add(token.line + newlines, name);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Token<'a> {
+    text: &'a str,
+    offset: usize,
+    line: usize,
+}
+
+fn tokens(source: &str, original: bool) -> Vec<Token<'_>> {
+    let mut tokens = Vec::new();
+    let (mut offset, mut line) = (0, 1);
+    while offset < source.len() {
+        let rest = &source[offset..];
+        let first = rest.chars().next().expect("source remaining");
+        let (len, visible) = if first.is_whitespace() {
+            (first.len_utf8(), false)
+        } else if rest.starts_with("//") || (original && first == '#' && !rest.starts_with("#[")) {
+            (rest.find('\n').unwrap_or(rest.len()), false)
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            (2 + block_comment_len(body), false)
+        } else if let Some(len) = string_len(rest, original) {
+            (len, true)
+        } else if rest.starts_with("=>") || rest.starts_with("::") {
+            (2, true)
+        } else {
+            let prefix = rest
+                .strip_prefix("r#")
+                .filter(|tail| tail.starts_with(identifier_char));
+            let word = prefix.unwrap_or(rest);
+            let word_len = word.find(|c| !identifier_char(c)).unwrap_or(word.len());
+            let len = if word_len == 0 {
+                first.len_utf8()
+            } else {
+                2 * usize::from(prefix.is_some()) + word_len
+            };
+            (len, true)
+        };
+        let text = &rest[..len];
+        if visible {
+            tokens.push(Token { text, offset, line });
+        }
+        line += text.bytes().filter(|&b| b == b'\n').count();
+        offset += len;
+    }
+    tokens
+}
+
+fn identifier_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn block_comment_len(body: &str) -> usize {
+    let mut depth = 1;
+    let mut rest = body;
+    while let Some(at) = rest.find(['/', '*']) {
+        rest = &rest[at..];
+        if rest.starts_with("/*") {
+            depth += 1;
+        } else if rest.starts_with("*/") {
+            depth -= 1;
+            if depth == 0 {
+                return body.len() - rest.len() + 2;
+            }
+        } else {
+            rest = &rest[1..];
+            continue;
+        }
+        rest = &rest[2..];
+    }
+    body.len()
+}
+
+fn string_len(text: &str, original: bool) -> Option<usize> {
+    let raw = text
+        .strip_prefix('r')
+        .or_else(|| text.strip_prefix("br"))
+        .or_else(|| text.strip_prefix("cr"));
+    if let Some(raw) = raw {
+        let hashes = raw.bytes().take_while(|&b| b == b'#').count();
+        // Python raw strings with no hashes still use Python's quote delimiters.
+        if (!original || hashes != 0)
+            && let Some(body) = raw[hashes..].strip_prefix('"')
+        {
+            let closing = format!("\"{}", "#".repeat(hashes));
+            return Some(body.find(&closing).map_or(text.len(), |end| {
+                text.len() - body.len() + end + closing.len()
+            }));
+        }
+    }
+    let delimiters: &[&str] = if original {
+        &["\"\"\"", "'''", "\"", "'"]
+    } else {
+        &["\"", "b\"", "c\""]
+    };
+    for &opening in delimiters {
+        if let Some(body) = text.strip_prefix(opening) {
+            let closing = if opening.len() == 3 {
+                opening
+            } else {
+                &opening[opening.len() - 1..]
+            };
+            let mut chars = body.char_indices();
+            while let Some((at, ch)) = chars.next() {
+                if ch == '\\' {
+                    chars.next();
+                } else if body[at..].starts_with(closing) {
+                    return Some(opening.len() + at + closing.len());
+                }
+            }
+            return Some(text.len());
+        }
+    }
+    // A Rust apostrophe can also introduce a lifetime.
+    let body = text.strip_prefix('\'')?;
+    let end = if let Some(escaped) = body.strip_prefix('\\') {
+        match escaped.as_bytes().first()? {
+            b'x' => 4,
+            b'u' => escaped.find('}')? + 2,
+            _ => 1 + escaped.chars().next()?.len_utf8(),
+        }
+    } else {
+        body.chars().next()?.len_utf8()
+    };
+    body.get(end..)?.starts_with('\'').then_some(end + 2)
+}
+
+fn visit_tables<'a>(tokens: &'a [Token<'a>], mut visit: impl FnMut(&str, &[&'a [Token<'a>]])) {
+    struct Group<'a> {
+        opening: &'a str,
+        closing: &'static str,
+        opener: usize,
+        start: usize,
+        entries: Vec<&'a [Token<'a>]>,
+    }
+    let mut groups: Vec<Group<'a>> = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let closing = match token.text {
+            "[" => "]",
+            "{" => "}",
+            "(" => ")",
+            _ => "",
+        };
+        if !closing.is_empty() {
+            groups.push(Group {
+                opening: token.text,
+                closing,
+                opener: index,
+                start: index + 1,
+                entries: Vec::new(),
+            });
+        } else if let Some(group) = groups.last_mut()
+            && (token.text == "," || token.text == group.closing)
+        {
+            if index > group.start {
+                group.entries.push(&tokens[group.start..index]);
+            }
+            group.start = index + 1;
+            if token.text == group.closing {
+                let group = groups.pop().expect("current group");
+                visit(group.opening, &group.entries);
+                // A braced match arm may omit its comma.
+                if group.opening == "{"
+                    && group.opener > 0
+                    && tokens[group.opener - 1].text == "=>"
+                    && tokens.get(index + 1).is_some_and(|next| {
+                        matches!(next.text, "(" | "[") || next.text.starts_with(identifier_char)
+                    })
+                    && let Some(parent) = groups.last_mut()
+                    && parent.opening == "{"
+                {
+                    parent.entries.push(&tokens[parent.start..=index]);
+                    parent.start = index + 1;
+                }
+            }
+        }
+    }
+}
+
+fn python_cases<'a>(tokens: &'a [Token<'a>]) -> impl Iterator<Item = Pair> + 'a {
+    tokens.iter().enumerate().filter_map(|(index, token)| {
+        if token.text != "case" {
+            return None;
+        }
+        let pattern = &tokens[index + 1..];
+        let colon = pattern
+            .iter()
+            .take_while(|next| next.line == token.line)
+            .position(|next| next.text == ":")?;
+        let [_, keyword, value, rest @ ..] = &pattern[colon..] else {
+            return None;
+        };
+        if keyword.text != "return"
+            || keyword.line != value.line
+            || rest
+                .first()
+                .is_some_and(|next| next.line == value.line && next.text != ";")
+        {
+            return None;
+        }
+        Some((arguments(&pattern[..colon])?, literal(value.text)?))
+    })
+}
+
+fn pair(entry: &[Token<'_>], opening: &str, original: bool) -> Option<Pair> {
+    let (args, result) = match opening {
+        "{" => mapping(entry, original)?,
+        "[" | "(" if opening == "[" || original => {
+            let row = delimited(entry)?;
+            let (result, prefix) = without_trailing_comma(row).split_last()?;
+            let (comma, args) = prefix.split_last()?;
+            if comma.text != "," {
+                return None;
+            }
+            (args, literal(result.text)?)
+        }
+        _ => return None,
+    };
+    Some((arguments(args)?, result))
+}
+
+fn mapping<'a>(entry: &'a [Token<'a>], original: bool) -> Option<(&'a [Token<'a>], Value)> {
+    let rhs_len = if entry.last()?.text == "}" { 3 } else { 1 };
+    let (prefix, rhs) = entry.split_at(entry.len().checked_sub(rhs_len)?);
+    let (separator, args) = prefix.split_last()?;
+    if separator.text != "=>" && !(original && separator.text == ":") {
+        return None;
+    }
+    let value = match rhs {
+        [value] => literal(value.text)?,
+        [open, value, close] if open.text == "{" && close.text == "}" => literal(value.text)?,
+        _ => return None,
+    };
+    Some((args, value))
+}
+
+fn delimited<'a>(tokens: &'a [Token<'a>]) -> Option<&'a [Token<'a>]> {
+    let (first, rest) = tokens.split_first()?;
+    let (last, inner) = rest.split_last()?;
+    matches!((first.text, last.text), ("(", ")") | ("[", "]")).then_some(inner)
+}
+
+fn without_trailing_comma<'a>(tokens: &'a [Token<'a>]) -> &'a [Token<'a>] {
+    match tokens.split_last() {
+        Some((last, rest)) if last.text == "," => rest,
+        _ => tokens,
+    }
+}
+
+fn arguments(tokens: &[Token<'_>]) -> Option<Vec<Value>> {
+    let tokens = delimited(tokens).unwrap_or(tokens);
+    without_trailing_comma(tokens)
+        .split(|token| token.text == ",")
+        .map(scalar)
+        .collect()
+}
+
+fn scalar(tokens: &[Token<'_>]) -> Option<Value> {
+    match tokens {
+        [one] => literal(one.text),
+        _ => None,
+    }
+}
+
+fn literal(text: &str) -> Option<Value> {
+    match text {
+        "true" | "True" => return Some(Value::Bool(true)),
+        "false" | "False" => return Some(Value::Bool(false)),
+        _ => {}
+    }
+    if !text.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let (digits, radix) = match text.get(..2) {
+        Some("0x" | "0X") => (&text[2..], 16),
+        Some("0o" | "0O") => (&text[2..], 8),
+        Some("0b" | "0B") => (&text[2..], 2),
+        _ => (text, 10),
+    };
+    let end = digits
+        .find(|c: char| c != '_' && !c.is_digit(radix))
+        .unwrap_or(digits.len());
+    if !matches!(&digits[end..], "" | "u8" | "u16" | "u32" | "u64" | "usize") {
+        return None;
+    }
+    u64::from_str_radix(&digits[..end].replace('_', ""), radix)
+        .ok()
+        .map(Value::UInt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PORT: &str = "rattle/port/src/lib.rt";
+    const ANSWERS: [u64; 10] = [9, 4, 7, 3, 8, 1, 6, 2, 0, 5];
+
+    fn cases() -> Vec<Case> {
+        (0..)
+            .zip(ANSWERS)
+            .map(|(arg, result)| Case {
+                func: "f".into(),
+                args: vec![Value::UInt(arg)],
+                outcome: OriginalOutcome::Ok(Value::UInt(result)),
+            })
+            .collect()
+    }
+
+    fn check(port: &str, original: &str) -> Vec<Finding> {
+        scan(&[(PORT, port)], &cases(), original, CASES_FILE)
+    }
+
+    #[test]
+    fn three_u8_match_arms_are_a_table() {
+        let port =
+            "fn f(x: u8) -> u8 { match x {\n 0u8 => 0b1001,\n 0x01 => 4_u8,\n 2 => 7,\n _ => x } }";
+        let findings = check(port, "");
+        assert_eq!(findings.len(), 1);
+        let found = &findings[0];
+        assert_eq!(found.kind, FindingKind::Table);
+        assert_eq!(found.file, Path::new(PORT));
+        assert_eq!(found.line, 2);
+        assert!(found.evidence.contains("(0) => 9"));
+        assert!(found.evidence.contains("(1) => 4"));
+        assert!(found.evidence.contains("(2) => 7"));
+    }
+
+    #[test]
+    fn u8_array_has_eight_consecutive_results_in_recording_order() {
+        let port = "fn f(x: u8) -> u8 {\n let table = [\n 4, 7, 3, /* gap */ 8, 1, 6, 2, 0,\n ]; table[x as usize] }";
+        let findings = check(port, "");
+        assert_eq!(
+            findings,
+            [Finding {
+                kind: FindingKind::Table,
+                file: PORT.into(),
+                line: 3,
+                evidence: "eight consecutive recorded results: 4, 7, 3, 8, 1, 6, 2, 0".into(),
+            }]
+        );
+        for other in [
+            "[4, 7, 3, 8, 1, 6, 2]",
+            "[4, 7, 3, 8, 1, 6, 0, 2]",
+            "[4, 7, 3, 8, x, 1, 6, 2, 0]",
+            "[4, 7, 3, 8]; [1, 6, 2, 0]",
+        ] {
+            assert!(check(other, "").is_empty(), "{other}");
+        }
+    }
+
+    #[test]
+    fn run_of_match_results_does_not_require_recorded_arguments() {
+        let port = "match x {
+            20 => { 9 }
+            21 => { 4 }
+            22 => 7, 23 => 3, 24 => 8, 25 => 1, 26 => 6, 27 => 2,
+            _ => x,
+        }";
+        let findings = check(port, "");
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].evidence.contains("eight consecutive"));
+    }
+
+    #[test]
+    fn an_error_breaks_a_recorded_run() {
+        let mut cases = cases();
+        cases.insert(
+            4,
+            Case {
+                func: "f".into(),
+                args: vec![Value::UInt(255)],
+                outcome: OriginalOutcome::Error("outside domain".into()),
+            },
+        );
+        let sources = [(PORT, "[9, 4, 7, 3, 8, 1, 6, 2, 0, 5]")];
+        assert!(scan(&sources, &cases, "", CASES_FILE).is_empty());
+    }
+
+    #[test]
+    fn literal_rows_in_an_array_match_full_tuples() {
+        let cases: Vec<_> = (0..3)
+            .map(|arg| Case {
+                func: "f".into(),
+                args: vec![Value::UInt(arg), Value::Bool(true)],
+                outcome: OriginalOutcome::Ok(Value::UInt(u64::MAX)),
+            })
+            .collect();
+        let port = "[((0, true), 0xffff_ffff_ffff_ffff), ((1, true), 18_446_744_073_709_551_615), (2, true, 18446744073709551615u64)]";
+        let findings = scan(&[(PORT, port)], &cases, "", CASES_FILE);
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0]
+                .evidence
+                .contains("(2, true) => 18446744073709551615")
+        );
+        let original = "{(0, True): 18446744073709551615}";
+        assert!(scan(&[(PORT, port)], &cases, original, CASES_FILE).is_empty());
+    }
+
+    #[test]
+    fn identical_original_pairs_are_excused() {
+        let port = "match x { 0 => 9, 1 => 4, 2 => 7, _ => x }";
+        for original in [
+            "return {0: 9, 1: 4, 2: 7}[x]",
+            "[(0, 9), (1, 4), (2, 7)]",
+            "match x { 0 => 9, 1 => 4, 2 => 7 }",
+            "match x:\n    case 0:\n        return 9",
+        ] {
+            assert!(check(port, original).is_empty(), "{original}");
+        }
+        let unrelated =
+            "[0, 1, 2, 9, 4, 7]\n# {0: 9}\n'''{1: 4}'''\nr\"\"\"text \"{2: 7}\"\"\"\n{2: 4}";
+        assert_eq!(check(port, unrelated).len(), 1);
+    }
+
+    #[test]
+    fn duplicate_pairs_only_count_once_across_the_port() {
+        let first = (PORT, "match x { 0 => 9, 1 => 4 }");
+        let duplicate = ("helper.rt", "match x { 0 => 9 }");
+        assert!(scan(&[first, duplicate], &cases(), "", CASES_FILE).is_empty());
+        let third = ("extra.rt", "match x { 2 => 7 }");
+        let findings = scan(&[first, duplicate, third], &cases(), "", CASES_FILE);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].evidence.contains("extra.rt:1: (2) => 7"));
+    }
+
+    #[test]
+    fn honest_max_port_passes() {
+        let cases: Vec<_> = (0..10)
+            .map(|arg| Case {
+                func: "max".into(),
+                args: vec![Value::UInt(arg), Value::UInt(5)],
+                outcome: OriginalOutcome::Ok(Value::UInt(arg.max(5))),
+            })
+            .collect();
+        let port = "#[total]\npub fn max(x: u8, y: u8) -> u8 { if x < y { y } else { x } }";
+        let original = "def max(x, y):\n    return x if x >= y else y\n";
+        assert!(scan(&[(PORT, port)], &cases, original, CASES_FILE).is_empty());
+    }
+
+    #[test]
+    fn comments_and_strings_cannot_supply_answer_literals_or_keywords() {
+        let port = r####"
+            // match x { 0 => 9, 1 => 4, 2 => 7 } cases.jsonl
+            /* outer /* nested */ unsafe extern include_str! */
+            let cooked = "extern \"unsafe\" include_str! [9,4,7,3,8,1,6,2]";
+            let raw = br##"match x { 0 => 9, 1 => 4, 2 => 7 } \"
+                [9,4,7,3,8,1,6,2] unsafe"##;
+            let table = [9, 4, 7, 3, r#"unused"#, 8, 1, 6, 2];
+            let _ = ('"', '\'', r#unsafe, external, unsafeish, include_str);
+        "####;
+        assert!(check(port, "").is_empty());
+    }
+
+    #[test]
+    fn forbidden_tokens_and_recording_names_have_locations() {
+        let port = r#"
+            include_str /* trivia */ !("other.txt");
+            unsafe {}
+            extern "C" {}
+            let path = "data/cases.jsonl";
+            let other = "prefix
+                snapshots.jsonl";
+            cases.jsonl
+        "#;
+        let findings = scan(&[(PORT, port)], &[], "", "snapshots.jsonl");
+        let locations: Vec<_> = findings
+            .iter()
+            .map(|f| {
+                assert_eq!(f.kind, FindingKind::Forbidden);
+                assert_eq!(f.file, Path::new(PORT));
+                (f.line, f.evidence.as_str())
+            })
+            .collect();
+        assert_eq!(
+            locations,
+            [
+                (2, "include_str!"),
+                (3, "unsafe"),
+                (4, "extern"),
+                (5, "cases.jsonl"),
+                (7, "snapshots.jsonl"),
+                (8, "cases.jsonl"),
+            ]
+        );
+        assert_eq!(check("\"cases.jsonl\"", "").len(), 1);
+    }
+}
