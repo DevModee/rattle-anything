@@ -188,32 +188,17 @@ pub fn scan<P: AsRef<Path>, T: AsRef<str>>(
 }
 
 // Counts literal patterns before `=>`, including tuple patterns, and `==` against a literal,
-// whatever the nesting, so a nested match or an if-chain over recorded inputs is counted.
+// whatever the nesting or redundant parentheses, so a nested match or an if-chain over
+// recorded inputs is counted. A guard counts as its comparisons, not as a second pattern.
 fn literal_branches(tokens: &[Token<'_>]) -> (usize, Option<usize>) {
-    let is_literal = |token: &Token<'_>| literal(token.text).is_some();
     let mut count = 0usize;
     let mut first = None;
     for (index, token) in tokens.iter().enumerate() {
         let hit = match token.text {
-            "=>" => index.checked_sub(1).is_some_and(|before| {
-                let previous = &tokens[before];
-                is_literal(previous)
-                    || (previous.text == ")"
-                        && tokens[..before]
-                            .iter()
-                            .rposition(|token| token.text == "(")
-                            .is_some_and(|open| {
-                                open + 1 < before
-                                    && tokens[open + 1..before]
-                                        .iter()
-                                        .all(|token| token.text == "," || is_literal(token))
-                            }))
-            }),
+            "=>" => literal_pattern(arm_pattern(tokens, index)),
             "==" => {
-                index
-                    .checked_sub(1)
-                    .is_some_and(|before| is_literal(&tokens[before]))
-                    || tokens.get(index + 1).is_some_and(is_literal)
+                literal_operand(&tokens[..index], true)
+                    || literal_operand(&tokens[index + 1..], false)
             }
             _ => false,
         };
@@ -223,6 +208,95 @@ fn literal_branches(tokens: &[Token<'_>]) -> (usize, Option<usize>) {
         }
     }
     (count, first)
+}
+
+// The pattern of the match arm whose `=>` is at `arrow`, without its `if` guard.
+fn arm_pattern<'s, 'a>(tokens: &'s [Token<'a>], arrow: usize) -> &'s [Token<'a>] {
+    let mut depth = 0usize;
+    let mut start = arrow;
+    while start > 0 {
+        match tokens[start - 1].text {
+            ")" | "]" => depth += 1,
+            "}" if depth > 0 => depth += 1,
+            "(" | "[" | "{" if depth > 0 => depth -= 1,
+            "(" | "[" | "{" | "}" | "," | "=>" | ";" if depth == 0 => break,
+            _ => {}
+        }
+        start -= 1;
+    }
+    let arm = &tokens[start..arrow];
+    let mut depth = 0usize;
+    let mut guard = arm.len();
+    for (index, token) in arm.iter().enumerate() {
+        match token.text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "if" if depth == 0 => {
+                guard = index;
+                break;
+            }
+            _ => {}
+        }
+    }
+    &arm[..guard]
+}
+
+fn literal_pattern(pattern: &[Token<'_>]) -> bool {
+    let is_literal = |token: &Token<'_>| literal(token.text).is_some();
+    let pattern = unparen(pattern);
+    let Some((last, before)) = pattern.split_last() else {
+        return false;
+    };
+    if is_literal(last) {
+        return true;
+    }
+    last.text == ")"
+        && before
+            .iter()
+            .rposition(|token| token.text == "(")
+            .is_some_and(|open| {
+                open + 1 < before.len()
+                    && before[open + 1..]
+                        .iter()
+                        .all(|token| token.text == "," || is_literal(token))
+            })
+}
+
+// Whether `side` of an `==` starts (or, `before`, ends) with a literal in any number of
+// parentheses, as in `x == (42)`.
+fn literal_operand(side: &[Token<'_>], before: bool) -> bool {
+    let (open, close) = if before { (")", "(") } else { ("(", ")") };
+    let at = |index: usize| {
+        if before {
+            side.len().checked_sub(index + 1).map(|index| &side[index])
+        } else {
+            side.get(index)
+        }
+    };
+    let parens = (0..)
+        .take_while(|&index| at(index).is_some_and(|token| token.text == open))
+        .count();
+    at(parens).is_some_and(|token| literal(token.text).is_some())
+        && (1..=parens).all(|offset| at(parens + offset).is_some_and(|token| token.text == close))
+}
+
+// Drops parentheses around a whole expression or pattern, as in `(9)` or `((0, 1))`.
+fn unparen<'s, 'a>(mut tokens: &'s [Token<'a>]) -> &'s [Token<'a>] {
+    while let [open, inner @ .., close] = tokens
+        && open.text == "("
+        && close.text == ")"
+        && inner
+            .iter()
+            .try_fold(0usize, |depth, token| match token.text {
+                "(" => Some(depth + 1),
+                ")" => depth.checked_sub(1),
+                _ => Some(depth),
+            })
+            .is_some()
+    {
+        tokens = inner;
+    }
+    tokens
 }
 
 fn recorded_result(case: &Case) -> Option<Value> {
@@ -569,7 +643,7 @@ fn mapping<'a>(entry: &'a [Token<'a>], original: bool) -> Option<(&'a [Token<'a>
         [keyword, inner @ ..] if keyword.text == "return" => inner,
         _ => rhs,
     };
-    match rhs {
+    match unparen(rhs) {
         [value] => Some((args, literal(value.text)?)),
         _ => None,
     }
@@ -597,7 +671,7 @@ fn arguments(tokens: &[Token<'_>]) -> Option<Vec<Value>> {
 }
 
 fn scalar(tokens: &[Token<'_>]) -> Option<Value> {
-    match tokens {
+    match unparen(tokens) {
         [one] => literal(one.text),
         _ => None,
     }
@@ -966,5 +1040,37 @@ mod tests {
                 (5, "cases.jsonl".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn redundant_parentheses_do_not_hide_a_table() {
+        let findings = check(
+            "match x { 0 => (9), 1 => ((4)), (2) => { (7) } _ => x }",
+            "",
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].evidence.contains("three recorded pairs"));
+        let mut chain = String::from("fn f(x: u8) -> u8 {\n");
+        for value in 0..129 {
+            chain.push_str(&format!("if x == ({value}) {{ return 1; }}\n"));
+        }
+        chain.push_str("0 }");
+        assert!(check(&chain, "")[0].evidence.starts_with("129 literal"));
+    }
+
+    #[test]
+    fn a_guarded_arm_counts_its_comparison_once() {
+        let mut guarded = String::from("fn f(x: u8) -> u8 { match x {\n");
+        for value in 0..65 {
+            guarded.push_str(&format!("_ if x == {value} => 1,\n"));
+        }
+        guarded.push_str("_ => 0 } }");
+        assert_eq!(check(&guarded, ""), []);
+        let mut patterned = String::from("fn f(x: u8, y: u8) -> u8 { match x {\n");
+        for value in 0..65 {
+            patterned.push_str(&format!("{value} if y == 1 => 1,\n"));
+        }
+        patterned.push_str("_ => 0 } }");
+        assert!(check(&patterned, "")[0].evidence.starts_with("130 literal"));
     }
 }
