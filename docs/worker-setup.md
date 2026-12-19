@@ -138,16 +138,24 @@ It writes `rattle-<REV>` and `rattle-<REV>.sha256` after checking the copy again
 
 ### 5. Run the demo
 
-```sh
-scripts/worker/demo-real.sh --out /tmp/rattle-real-demo rattle@<SERVER_IP>
+The evidence names the host exactly as you pass it, so give the server an alias in `~/.ssh/config` first:
+
+```
+Host rattle-worker
+    HostName <SERVER_IP>
+    User rattle
 ```
 
-It reads `bootstrap.DONE` and writes this profile into `project/rattle-anything.toml`, a copy of `examples/max`:
+```sh
+scripts/worker/demo-real.sh --out /tmp/rattle-real-demo rattle-worker
+```
+
+It reads `bootstrap.DONE` in the login's home and writes this profile into `project/rattle-anything.toml`, a copy of `examples/max`:
 
 ```toml
 [workers.hetzner]
 kind = "ssh"
-host = "rattle@<SERVER_IP>"
+host = "rattle-worker"
 rattle_root = "/home/rattle/rattle/rattle"   # the rattle folder of the checkout, which holds MODULE.bazel
 workdir = "/home/rattle/work"                # created 0700 by the setup
 rattle_rev = "<RATTLE_REV>"                  # the commit the setup checked out
@@ -155,7 +163,9 @@ rattle_sha256 = "<compiler_sha256 from bootstrap.DONE>"
 build_timeout_s = 7200
 ```
 
-Every command runs with `--worker hetzner`, which picks this project profile over `RATTLE_ANYTHING_WORKER` and any user configuration, and none of `fake`, `local` or `ssh`. Pass `--rev` or `--sha256` to require the revision and compiler you expect. The script stops at the first command that exits non-zero, `prove` and `gate` included; that is a result too. The output folder holds `transcript.txt` (each command, its output as printed, exit code and duration), `summary.txt`, the worker's facts (CPU, RAM, Bazel version, revision, a clean checkout, compiler sha256), the project with `cases.jsonl`, `contracts.toml` and `rattle/`, and `SHA256SUMS` over all of it. Nothing is rewritten after it is printed. It does show paths on your machine; choose `--out` with that in mind before publishing.
+Every command runs with `--worker hetzner`, which picks this project profile over `RATTLE_ANYTHING_WORKER` and any user configuration, and none of `fake`, `local` or `ssh`. Pass `--rev` or `--sha256` to require the revision and compiler you expect. The script stops at the first command that exits non-zero, `prove` and `gate` included; that is a result too. `gate` builds the proved harness again and then replays all 65,536 `(u8, u8)` inputs on the worker; the replay keeps up to 1024 inputs in flight, so it takes seconds to a few minutes rather than one round trip per input. The output folder holds `transcript.txt` (each command, its output as printed, exit code and duration), `summary.txt`, the worker's facts (CPU, RAM, Bazel version, revision, a clean checkout, compiler sha256), the sha256 of the `rattle-anything` binary and the local `ssh` (its path and `ssh -V`), the project with `cases.jsonl`, `contracts.toml` and `rattle/`, and `SHA256SUMS` over all of it. Nothing is rewritten after it is printed. The script ends with `demo finished: every step exited 0` and exit 0 only when every step passed and `SHA256SUMS` was written completely.
+
+Commands run from the repository or the output folder with relative paths, and `rattle-anything` runs from a temporary folder on `PATH`, so the transcript names no folder on your machine except where `ssh` is installed; `RATTLE_ANYTHING_SSH` is unset so the recorded `ssh` is the one used. What remains is the host as you passed it, the worker's paths and hardware, the rattle-anything commit and its subject, and the times of each step. Since `SHA256SUMS` covers the transcript, redacting it afterwards breaks the checksums; pick the alias and `--out` before running.
 
 ### 6. Tear down
 

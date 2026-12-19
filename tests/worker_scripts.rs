@@ -613,6 +613,157 @@ fn good_marker() -> String {
     )
 }
 
+fn run_demo(dir: &Path, bin: &Path, envs: &[(&str, &str)]) -> std::process::Output {
+    let mut command = Command::new(repo().join("scripts/worker/demo-real.sh"));
+    command
+        .args(["--out"])
+        .arg(dir.join("evidence"))
+        .arg("rattle-worker")
+        .current_dir(dir)
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("RATTLE_ANYTHING_SSH", "/somewhere/else/ssh");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().unwrap()
+}
+
+/// Checks SHA256SUMS against every other file in `evidence`.
+fn sums_cover_everything(evidence: &Path) {
+    let sums = fs::read_to_string(evidence.join("SHA256SUMS")).unwrap();
+    let mut listed = Vec::new();
+    for line in sums.lines() {
+        let (digest, name) = line.split_once("  ").unwrap();
+        let bytes = fs::read(evidence.join(name)).unwrap();
+        assert_eq!(digest, rattle_anything::manifest::sha256(&bytes), "{name}");
+        listed.push(name.to_owned());
+    }
+    let mut files = Vec::new();
+    let mut stack = vec![evidence.to_owned()];
+    while let Some(folder) = stack.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let name = path
+                    .strip_prefix(evidence)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                if name != "SHA256SUMS" {
+                    files.push(name);
+                }
+            }
+        }
+    }
+    files.sort();
+    listed.sort();
+    assert_eq!(files, listed);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_demo_keeps_complete_evidence_without_local_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let bin = stubs(&dir, &good_marker());
+    let output = run_demo(&dir, &bin, &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        stdout.contains("demo finished: every step exited 0"),
+        "{stdout}"
+    );
+    let evidence = dir.join("evidence");
+    sums_cover_everything(&evidence);
+    assert!(!evidence.join(".rc").exists());
+    let transcript = fs::read_to_string(evidence.join("transcript.txt")).unwrap();
+    assert!(
+        transcript.contains("$ rattle-anything -C project --worker hetzner gate\n"),
+        "{transcript}"
+    );
+    // No command or note names a folder on this machine; only the ssh in use is recorded
+    // where it is.
+    let stub_ssh = format!("{}\n", bin.join("ssh").display());
+    assert!(transcript.contains(&stub_ssh), "{transcript}");
+    let rest = transcript.replace(&stub_ssh, "");
+    for path in [dir.to_str().unwrap(), repo().to_str().unwrap()] {
+        assert!(!rest.contains(path), "{transcript}");
+    }
+    // The marker's rattle_root is the one the facts use, and the marker is read from the
+    // login's home.
+    let ssh = fs::read_to_string(dir.join("ssh.log")).unwrap();
+    assert!(ssh.contains("cd /srv/worker/rattle/rattle &&"), "{ssh}");
+    assert!(
+        ssh.lines().any(|line| line == "cat bootstrap.DONE"),
+        "{ssh}"
+    );
+    assert!(transcript.contains("OpenSSH_stub"), "{transcript}");
+    let manifest = fs::read_to_string(evidence.join("project/rattle-anything.toml")).unwrap();
+    assert!(manifest.contains("rattle_root = \"/srv/worker/rattle/rattle\"\n"));
+    // rattle-anything ran with the ssh this script uses, not one from the environment.
+    let runs = fs::read_to_string(dir.join("rattle-anything.log")).unwrap();
+    assert!(
+        runs.lines().all(|line| line.ends_with(" ssh=unset")),
+        "{runs}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_demo_stops_on_an_incomplete_marker_or_a_failed_step() {
+    for (marker, envs) in [
+        (
+            good_marker().replace("rattle_root=/srv/worker/rattle/rattle\n", ""),
+            vec![],
+        ),
+        (good_marker().replace(PINNED_REV, ""), vec![]),
+        (good_marker(), vec![("STUB_FAIL_AT", "prove")]),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let bin = stubs(&dir, &marker);
+        let output = run_demo(&dir, &bin, &envs);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{marker}");
+        assert!(!stdout.contains("demo finished"), "{stdout}");
+        sums_cover_everything(&dir.join("evidence"));
+        let transcript = fs::read_to_string(dir.join("evidence/transcript.txt")).unwrap();
+        assert!(
+            !transcript.contains("--worker hetzner gate"),
+            "{transcript}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_demo_fails_when_it_cannot_write_its_checksums() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let bin = stubs(&dir, &good_marker());
+    // Hashing standard input works; hashing a named file fails.
+    let broken =
+        "#!/bin/sh\nif [ $# -gt 0 ] && [ \"$1\" != -a ]; then exit 1; fi\necho \"0000  -\"\n";
+    write_executable(&bin.join("sha256sum"), broken);
+    let output = run_demo(&dir, &bin, &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stdout}");
+    assert!(!stdout.contains("demo finished"), "{stdout}");
+    assert!(
+        stderr.contains("SHA256SUMS could not be written"),
+        "{stderr}"
+    );
+    assert!(!dir.join("evidence/SHA256SUMS").exists());
+    assert!(!dir.join("evidence/SHA256SUMS.part").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn save_compiler_checks_the_copy_and_can_be_run_again() {

@@ -9,6 +9,9 @@
 # it over RATTLE_ANYTHING_WORKER and any user configuration, runs doctor, record, scaffold,
 # compare, infer, accept --all, prove and gate, and stops at the first command that fails. Outputs
 # are saved as printed; nothing is rewritten afterwards. The folder ends with SHA256SUMS.
+#
+# Commands run from the repository or the output folder and name no path outside them. HOST is
+# printed as given: an ssh alias (see docs/worker-setup.md) keeps the server's address out.
 set -eu
 
 usage() {
@@ -31,8 +34,24 @@ done
 case $host in
     -* | *[!A-Za-z0-9._@-]*) printf '%s\n' "host must match [A-Za-z0-9._@-]+" >&2; exit 2 ;;
 esac
+if printf '%s\n' "$host" | grep -Eq '(^|@)[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+    printf '%s\n' "note: the evidence will name $host; an ssh alias keeps the address out of it" >&2
+fi
+
+# sha256: sha256sum's output, from whichever tool this machine has.
+if command -v sha256sum > /dev/null 2>&1; then
+    sha256() { sha256sum "$@"; }
+elif command -v shasum > /dev/null 2>&1; then
+    sha256() { shasum -a 256 "$@"; }
+else
+    printf '%s\n' "neither sha256sum nor shasum is available, so SHA256SUMS cannot be written" >&2
+    exit 2
+fi
+command -v ssh > /dev/null 2>&1 || { printf '%s\n' "ssh is not available" >&2; exit 2; }
+# rattle-anything runs the same ssh as this script, which the evidence records.
+unset RATTLE_ANYTHING_SSH
+
 profile=hetzner
-remote_home=/home/rattle
 out=${out:-$PWD/rattle-real-demo-$(date -u +%Y%m%dT%H%M%SZ)}
 if [ -e "$out" ]; then
     printf '%s\n' "$out already exists; pick a new --out" >&2
@@ -44,21 +63,45 @@ transcript=$out/transcript.txt
 summary=$out/summary.txt
 : > "$transcript"
 : > "$summary"
+# The binary and scratch files stay outside the evidence.
+scratch=$(mktemp -d)
 
 note() {
     printf '%s\n' "$*" | tee -a "$transcript"
 }
 
+# Writes SHA256SUMS over every other file, or fails without leaving a partial one.
+write_sums() (
+    cd "$out" || exit 1
+    find . -type f ! -name SHA256SUMS ! -name SHA256SUMS.part | LC_ALL=C sort > "$scratch/files" || exit 1
+    : > SHA256SUMS.part || exit 1
+    while IFS= read -r file; do
+        sha256 "${file#./}" >> SHA256SUMS.part || exit 1
+    done < "$scratch/files"
+    [ "$(wc -l < SHA256SUMS.part)" -eq "$(wc -l < "$scratch/files")" ] || exit 1
+    mv SHA256SUMS.part SHA256SUMS
+)
+
 finish() {
     status=$?
+    rm -f "$out/.rc"
     if [ "$status" -eq 0 ]; then
-        note "== demo finished: every step exited 0"
+        note "== every step exited 0"
     else
-        note "== demo stopped with exit $status; see the last step above"
+        note "== stopped with exit $status; see the last step above"
     fi
-    (cd "$out" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | sed 's|^\./||' |
-        while IFS= read -r file; do shasum -a 256 "$file"; done > SHA256SUMS) || true
-    printf '%s\n' "evidence: $out"
+    if write_sums; then
+        if [ "$status" -eq 0 ]; then
+            printf '%s\n' "demo finished: every step exited 0"
+        fi
+        printf '%s\n' "evidence: $out"
+    else
+        rm -f "$out/SHA256SUMS.part"
+        printf '%s\n' "SHA256SUMS could not be written, so the evidence in $out is incomplete" >&2
+        [ "$status" -ne 0 ] || status=1
+    fi
+    rm -rf "$scratch"
+    exit "$status"
 }
 trap finish 0
 trap 'exit 1' HUP INT TERM
@@ -83,23 +126,43 @@ step() {
 }
 
 remote() {
-    ssh -o BatchMode=yes -o ConnectTimeout=30 -- "$host" "$@"
+    ssh -n -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -- "$host" "$@"
+}
+
+local_ssh() {
+    command -v ssh
+    ssh -V 2>&1
+}
+
+sha256_of_rattle_anything() {
+    sha256 < "$scratch/bin/rattle-anything"
 }
 
 note "rattle-anything real-worker demo, $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 note "worker: $host (profile $profile)"
-step "rattle-anything source" git -C "$root" log -1 --format='commit %H%n%s'
-step "rattle-anything tree state" git -C "$root" status --porcelain --untracked-files=no
-step "build" cargo build --locked --manifest-path "$root/Cargo.toml"
-# Cargo picks the binary, whatever target-dir or build target its config sets.
-rattle_anything() {
-    cargo run -q --locked --manifest-path "$root/Cargo.toml" -- "$@"
-}
-step "version" rattle_anything --version
+cd "$root"
+step "rattle-anything source" git log -1 --format='commit %H%n%s'
+step "rattle-anything tree state" git status --porcelain --untracked-files=no
+step "build" cargo build --locked -q
+# Cargo names the binary it built, whatever target-dir or build target its config sets. It runs
+# from a folder on PATH, so no command shows where this repository is.
+built=$(cargo build --locked -q --message-format=json | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
+if [ -z "$built" ] || [ "$(printf '%s\n' "$built" | wc -l)" -ne 1 ] || [ ! -x "$built" ]; then
+    note "cargo did not name exactly one rattle-anything binary"
+    exit 1
+fi
+mkdir "$scratch/bin"
+cp "$built" "$scratch/bin/rattle-anything"
+PATH=$scratch/bin:$PATH
+export PATH
+step "version" rattle-anything --version
+step "binary" sha256_of_rattle_anything
+step "local ssh" local_ssh
 
-# The worker's marker names the revision and compiler it set up; both are pinned in the profile.
-step "worker marker" remote cat "$remote_home/bootstrap.DONE"
-marker=$(remote cat "$remote_home/bootstrap.DONE")
+# The worker's marker, in the login's home, names the revision and compiler it set up; both are
+# pinned in the profile.
+step "worker marker" remote cat bootstrap.DONE
+marker=$(remote cat bootstrap.DONE)
 field() {
     printf '%s\n' "$marker" | sed -n "s/^$1=//p" | head -n 1
 }
@@ -107,6 +170,27 @@ worker_rev=$(field rev)
 worker_sha=$(field compiler_sha256)
 rattle_root=$(field rattle_root)
 workdir=$(field workdir)
+case $worker_rev in
+    *[!0-9a-f]* | '') bad_rev=1 ;;
+    *) bad_rev=$(( ${#worker_rev} != 40 && ${#worker_rev} != 64 )) ;;
+esac
+case $worker_sha in
+    *[!0-9a-f]* | '') bad_sha=1 ;;
+    *) bad_sha=$(( ${#worker_sha} != 64 )) ;;
+esac
+if [ "$bad_rev" -ne 0 ] || [ "$bad_sha" -ne 0 ]; then
+    note "the worker's bootstrap.DONE has no full revision or compiler sha256"
+    exit 1
+fi
+for path in "$rattle_root" "$workdir"; do
+    case $path in
+        /*) ;;
+        *) note "the worker's bootstrap.DONE has no absolute rattle_root and workdir"; exit 1 ;;
+    esac
+    case $path in
+        *[!A-Za-z0-9._/-]* | *..*) note "the worker's bootstrap.DONE has a path outside [A-Za-z0-9._/-]: $path"; exit 1 ;;
+    esac
+done
 if [ -n "$rev" ] && [ "$rev" != "$worker_rev" ]; then
     note "the worker is at Rattle $worker_rev, not $rev"
     exit 1
@@ -120,16 +204,15 @@ step "worker facts" remote 'uname -srm; . /etc/os-release && echo "$PRETTY_NAME"
 echo "cores $(nproc)"; grep -E "^(MemTotal|SwapTotal):" /proc/meminfo
 grep -m 1 "^model name" /proc/cpuinfo
 df -h "$HOME" | tail -n 1
-cd "$HOME/rattle/rattle" && bazel --version && git rev-parse HEAD &&
-echo "untracked or changed files: $(git -C .. status --porcelain --untracked-files=all | wc -l)" &&
+cd '"$rattle_root"' && bazel --version && git rev-parse HEAD &&
+echo "untracked or changed files: $(git -C "$(git rev-parse --show-toplevel)" status --porcelain --untracked-files=all | wc -l)" &&
 sha256sum build/rattle'
 
-project=$out/project
-mkdir -p "$project/original" "$project/rattle/port/src"
-cp "$root/examples/max/rattle-anything.toml" "$project/"
-cp "$root/examples/max/original/max.py" "$project/original/"
-cp "$root/examples/max/rattle/port/src/lib.rt" "$project/rattle/port/src/"
-cat >> "$project/rattle-anything.toml" << EOF
+mkdir -p "$out/project/original" "$out/project/rattle/port/src"
+cp examples/max/rattle-anything.toml "$out/project/"
+cp examples/max/original/max.py "$out/project/original/"
+cp examples/max/rattle/port/src/lib.rt "$out/project/rattle/port/src/"
+cat >> "$out/project/rattle-anything.toml" << EOF
 
 [workers.$profile]
 kind = "ssh"
@@ -140,11 +223,11 @@ rattle_rev = "$worker_rev"
 rattle_sha256 = "$worker_sha"
 build_timeout_s = 7200
 EOF
-step "project manifest" cat "$project/rattle-anything.toml"
-
 cd "$out"
+step "project manifest" cat project/rattle-anything.toml
+
 run() {
-    step "$1" rattle_anything -C project --worker "$profile" "$@"
+    step "$1" rattle-anything -C project --worker "$profile" "$@"
 }
 run doctor
 run record
@@ -153,4 +236,7 @@ run compare
 run infer
 run accept --all
 run prove
+note ""
+note "gate builds the proved harness again, then replays all 65,536 (u8, u8) inputs on the worker;"
+note "the replay sends many inputs per round trip and takes seconds to a few minutes."
 run gate
