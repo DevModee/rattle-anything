@@ -244,11 +244,7 @@ impl Toolchain for Local {
         snapshot(workspace, &stage.path.join("source"), root)?;
         let output = stage.path.join("build");
         fs::create_dir(&output)?;
-        let disk_cache = stage
-            .path
-            .parent()
-            .expect("stage directory has a parent")
-            .join(DISK_CACHE);
+        let disk_cache = disk_cache(&stage.path, self.config.workdir.is_none())?;
         Ok(Box::new(LocalStage {
             stage,
             output,
@@ -257,6 +253,45 @@ impl Toolchain for Local {
             config: self.config.clone(),
             binary: None,
         }))
+    }
+}
+
+// The cache sits beside the stage. Under the shared temporary directory its name carries the
+// user id. Either way it must be a directory of ours that no one else can write, so another
+// local user cannot plant action-cache entries that a proved build would reuse.
+fn disk_cache(stage: &Path, shared_parent: bool) -> Result<PathBuf> {
+    let parent = stage.parent().expect("stage directory has a parent");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        let owner = fs::metadata(stage)?.uid();
+        let cache = if shared_parent {
+            parent.join(format!("{DISK_CACHE}-{owner}"))
+        } else {
+            parent.join(DISK_CACHE)
+        };
+        match fs::DirBuilder::new().mode(0o700).create(&cache) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("creating {}", cache.display()));
+            }
+        }
+        let metadata = fs::symlink_metadata(&cache)
+            .with_context(|| format!("inspecting {}", cache.display()))?;
+        ensure!(
+            metadata.is_dir()
+                && metadata.uid() == owner
+                && metadata.permissions().mode() & 0o022 == 0,
+            "Bazel disk cache {} must be a directory you own that others cannot write",
+            cache.display()
+        );
+        Ok(cache)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = shared_parent;
+        Ok(parent.join(DISK_CACHE))
     }
 }
 
@@ -925,6 +960,33 @@ done"#;
                 Outcome::Ok(Value::UInt(1)),
             ],
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_disk_cache_must_be_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let stage = temp.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        let cache = disk_cache(&stage, true).unwrap();
+        assert!(
+            cache
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("rattle-anything-disk-cache-")
+        );
+        assert_eq!(
+            fs::metadata(&cache).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(disk_cache(&stage, true).is_err());
+        let shared = temp.path().join(DISK_CACHE);
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(disk_cache(&stage, false).unwrap(), shared);
     }
 
     #[test]
