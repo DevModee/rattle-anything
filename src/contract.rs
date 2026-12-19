@@ -1,7 +1,1298 @@
-//! Stub: not implemented yet.
+//! Atomic installation and freezing of accepted contract clauses.
 
-use crate::cli::{AcceptArgs, Global, not_implemented};
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
-pub fn accept(_g: &Global, _a: &AcceptArgs) -> anyhow::Result<i32> {
-    not_implemented("accept")
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::Serialize;
+
+use crate::cli::{AcceptArgs, EXIT_PASS, EXIT_USAGE, Global};
+use crate::manifest::{self, Manifest};
+use crate::model::{CONTRACTS_FILE, ClauseKind, ClauseStatus, ContractSet, Sig, write_atomic};
+use crate::report::NOT_PROVED;
+use crate::scaffold::{self, AUTO_LIB_ANTT, GUARD_LIB, PORT_LIB, PORT_PROOFS_LIB, WORKSPACE_DIR};
+
+/// Port specs directory relative to `rattle/`.
+pub const PORT_SPECS_DIR: &str = "port/specs";
+
+/// Summary of an `accept` run for human and JSON output.
+#[derive(Debug, Clone, Serialize)]
+pub struct AcceptReport {
+    /// Function name from the manifest.
+    pub func: String,
+    /// Identifiers of all installed (accepted or proved) clauses in emission order.
+    pub installed_ids: Vec<String>,
+    /// Installed clause lines written into `rattle/port/src/lib.rt`.
+    pub clauses: Vec<String>,
+    /// Frozen SHA-256 over accepted and proved clauses.
+    pub clauses_sha256: String,
+    /// Frozen SHA-256 over `rattle/port/specs/`.
+    pub specs_sha256: String,
+    /// Whether any file on disk changed during this run.
+    pub changed: bool,
+    /// Required honesty notices.
+    pub honesty: Vec<&'static str>,
+}
+
+impl AcceptReport {
+    /// Writes a human-readable or JSON report followed by a trailing newline.
+    pub fn write(&self, mut writer: impl Write, json: bool) -> io::Result<()> {
+        if json {
+            serde_json::to_writer(&mut writer, self)?;
+            return writeln!(writer);
+        }
+        writeln!(
+            writer,
+            "Accepted {} clause(s) for {}:",
+            self.clauses.len(),
+            self.func
+        )?;
+        for line in &self.clauses {
+            writeln!(writer, "{line}")?;
+        }
+        writeln!(writer, "clauses_sha256: {}", self.clauses_sha256)?;
+        writeln!(writer, "specs_sha256: {}", self.specs_sha256)?;
+        for notice in &self.honesty {
+            writeln!(writer, "{notice}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Implements the `accept` subcommand.
+pub fn accept(g: &Global, a: &AcceptArgs) -> Result<i32> {
+    let dir = g
+        .dir
+        .as_deref()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    match accept_project(&dir, a) {
+        Ok(report) => {
+            report
+                .write(io::stdout().lock(), g.json)
+                .context("writing accept report")?;
+            Ok(EXIT_PASS)
+        }
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            Ok(EXIT_USAGE)
+        }
+    }
+}
+
+/// Atomically installs and freezes the selected clauses for a project directory.
+pub fn accept_project(dir: &Path, args: &AcceptArgs) -> Result<AcceptReport> {
+    accept_with_writer(dir, args, write_atomic)
+}
+
+/// Computes the frozen SHA-256 of `rattle/port/specs/`.
+///
+/// A missing `specs/` directory hashes identically to an empty directory (`sha256(b"")`).
+/// If the path exists it must be a regular directory whose contents are hashed with
+/// [`manifest::tree_sha256`].
+pub fn specs_sha256(specs_dir: &Path) -> Result<String> {
+    match fs::symlink_metadata(specs_dir) {
+        Ok(meta) if meta.is_dir() => manifest::tree_sha256(specs_dir),
+        Ok(_) => bail!("{} is not a directory", specs_dir.display()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(manifest::sha256(b"")),
+        Err(err) => Err(err).with_context(|| format!("inspecting {}", specs_dir.display())),
+    }
+}
+
+/// Verifies that frozen contract hashes and `rattle/port/src/lib.rt` match `contracts.toml`.
+///
+/// Used by `gate` and `prove` to detect edited accepted clauses or modified `specs/` files.
+pub fn verify_frozen(dir: &Path) -> Result<()> {
+    let manifest = Manifest::load(dir)?;
+    let contracts = ContractSet::load(dir)?;
+
+    let frozen_clauses = contracts
+        .clauses_sha256
+        .as_deref()
+        .context("contracts are not frozen; run `rattle-anything accept`")?;
+    let frozen_specs = contracts
+        .specs_sha256
+        .as_deref()
+        .context("specs are not frozen; run `rattle-anything accept`")?;
+
+    let expected_lines = expected_clause_lines(&contracts);
+    ensure!(
+        !expected_lines.is_empty(),
+        "no accepted clauses in {CONTRACTS_FILE}"
+    );
+
+    let actual_clauses = contracts.accepted_clauses_sha256();
+    ensure!(
+        actual_clauses == frozen_clauses,
+        "accepted clauses in {CONTRACTS_FILE} do not match frozen clauses_sha256"
+    );
+
+    let specs_dir = dir.join(WORKSPACE_DIR).join(PORT_SPECS_DIR);
+    let actual_specs = specs_sha256(&specs_dir)?;
+    ensure!(
+        actual_specs == frozen_specs,
+        "{WORKSPACE_DIR}/{PORT_SPECS_DIR} does not match frozen specs_sha256"
+    );
+
+    let lib_path = dir.join(WORKSPACE_DIR).join(PORT_LIB);
+    let lib_text =
+        fs::read_to_string(&lib_path).with_context(|| format!("reading {}", lib_path.display()))?;
+    let parsed = parse_target_fn(&lib_text, &manifest.func, &manifest.sig)
+        .with_context(|| format!("checking {}", lib_path.display()))?;
+
+    ensure!(
+        parsed.clause_lines == expected_lines,
+        "clauses on `pub fn {}` in {WORKSPACE_DIR}/{PORT_LIB} do not match frozen {CONTRACTS_FILE}",
+        manifest.func
+    );
+
+    Ok(())
+}
+
+struct StagedWrite {
+    path: PathBuf,
+    new_bytes: Vec<u8>,
+    original: Option<Vec<u8>>,
+}
+
+fn accept_with_writer<W>(dir: &Path, args: &AcceptArgs, mut writer: W) -> Result<AcceptReport>
+where
+    W: FnMut(&Path, &[u8]) -> Result<()>,
+{
+    ensure!(
+        args.all ^ !args.ids.is_empty(),
+        "pass either one or more clause ids or --all"
+    );
+
+    let manifest = Manifest::load(dir)?;
+    let existing = ContractSet::load(dir)?;
+    ensure!(
+        !existing.clauses.is_empty(),
+        "no clauses found in {CONTRACTS_FILE}; run `rattle-anything infer` first"
+    );
+
+    let selected: HashSet<&str> = if args.all {
+        existing.clauses.iter().map(|c| c.id.as_str()).collect()
+    } else {
+        let mut set = HashSet::with_capacity(args.ids.len());
+        for id in &args.ids {
+            ensure!(
+                existing.clauses.iter().any(|c| c.id == *id),
+                "unknown clause id {id:?} in {CONTRACTS_FILE}"
+            );
+            set.insert(id.as_str());
+        }
+        set
+    };
+
+    let mut updated = existing.clone();
+    let old_clauses_sha = existing.accepted_clauses_sha256();
+    for clause in &mut updated.clauses {
+        if selected.contains(clause.id.as_str()) {
+            clause.accept();
+        }
+    }
+    let new_clauses_sha = updated.accepted_clauses_sha256();
+    // If previously frozen contracts changed, previously proved clauses must be re-proved.
+    if existing.clauses_sha256.is_some() && old_clauses_sha != new_clauses_sha {
+        for clause in &mut updated.clauses {
+            clause.demote();
+        }
+    }
+
+    let workspace = dir.join(WORKSPACE_DIR);
+    let specs_sha = specs_sha256(&workspace.join(PORT_SPECS_DIR))?;
+    updated.clauses_sha256 = Some(new_clauses_sha.clone());
+    updated.specs_sha256 = Some(specs_sha.clone());
+
+    let clause_lines = expected_clause_lines(&updated);
+    ensure!(
+        !clause_lines.is_empty(),
+        "no clauses selected for installation"
+    );
+
+    // Stage every file's complete new content in memory before touching disk.
+    let lib_path = workspace.join(PORT_LIB);
+    let lib_original = fs::read(&lib_path).with_context(|| {
+        format!(
+            "reading {} (create or scaffold the port first)",
+            lib_path.display()
+        )
+    })?;
+    let lib_text = String::from_utf8(lib_original.clone())
+        .with_context(|| format!("{} is not valid UTF-8", lib_path.display()))?;
+    let lib_new = rewrite_port_clauses(&lib_text, &manifest.func, &manifest.sig, &clause_lines)
+        .with_context(|| format!("refusing to edit {}", lib_path.display()))?;
+
+    let guard_path = workspace.join(GUARD_LIB);
+    let guard_original = read_optional(&guard_path)?;
+    let guard_new = scaffold::render_guard(&manifest.func, &manifest.sig, &updated)?;
+
+    let proofs_path = workspace.join(PORT_PROOFS_LIB);
+    let proofs_original = read_optional(&proofs_path)?;
+    let proofs_new = ensure_auto_opt_in(proofs_original.as_deref())?;
+
+    let contracts_path = dir.join(CONTRACTS_FILE);
+    let contracts_original = Some(
+        fs::read(&contracts_path)
+            .with_context(|| format!("reading {}", contracts_path.display()))?,
+    );
+    let contracts_new = encode_contracts(&updated)?;
+
+    let staged = vec![
+        StagedWrite {
+            path: lib_path,
+            new_bytes: lib_new.into_bytes(),
+            original: Some(lib_original),
+        },
+        StagedWrite {
+            path: proofs_path,
+            new_bytes: proofs_new,
+            original: proofs_original,
+        },
+        StagedWrite {
+            path: guard_path,
+            new_bytes: guard_new.into_bytes(),
+            original: guard_original,
+        },
+        StagedWrite {
+            path: contracts_path,
+            new_bytes: contracts_new,
+            original: contracts_original,
+        },
+    ];
+
+    let changed = commit_staged(&staged, &mut writer)?;
+
+    let installed_ids = installed_clause_ids(&updated);
+
+    Ok(AcceptReport {
+        func: manifest.func,
+        installed_ids,
+        clauses: clause_lines,
+        clauses_sha256: new_clauses_sha,
+        specs_sha256: specs_sha,
+        changed,
+        honesty: vec![NOT_PROVED],
+    })
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn encode_contracts(contracts: &ContractSet) -> Result<Vec<u8>> {
+    let mut text = toml::to_string(contracts).context("serializing contracts.toml")?;
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    Ok(text.into_bytes())
+}
+
+fn ensure_auto_opt_in(existing: Option<&[u8]>) -> Result<Vec<u8>> {
+    let Some(bytes) = existing else {
+        return Ok(AUTO_LIB_ANTT.as_bytes().to_vec());
+    };
+    let text = std::str::from_utf8(bytes)
+        .with_context(|| format!("{WORKSPACE_DIR}/{PORT_PROOFS_LIB} is not valid UTF-8"))?;
+    let has_default_tactic = text.lines().any(|line| {
+        let trimmed = line.trim_start();
+        !trimmed.starts_with("--") && trimmed.contains("default_tactic")
+    });
+    if has_default_tactic {
+        return Ok(bytes.to_vec());
+    }
+    let mut out = text.to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(AUTO_LIB_ANTT);
+    Ok(out.into_bytes())
+}
+
+/// Ensures `dir` exists and appends every directory newly created to `created_dirs`.
+fn create_dirs_tracked(dir: &Path, created_dirs: &mut Vec<PathBuf>) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut cursor = dir;
+    while !cursor.exists() {
+        missing.push(cursor.to_path_buf());
+        match cursor.parent() {
+            Some(parent) => cursor = parent,
+            None => break,
+        }
+    }
+    for dir_to_create in missing.into_iter().rev() {
+        fs::create_dir(&dir_to_create)
+            .with_context(|| format!("creating {}", dir_to_create.display()))?;
+        created_dirs.push(dir_to_create);
+    }
+    Ok(())
+}
+
+fn commit_staged<W>(staged: &[StagedWrite], writer: &mut W) -> Result<bool>
+where
+    W: FnMut(&Path, &[u8]) -> Result<()>,
+{
+    let mut written_indices = Vec::new();
+    let mut created_dirs = Vec::new();
+
+    for (index, entry) in staged.iter().enumerate() {
+        if entry.original.as_deref() == Some(entry.new_bytes.as_slice()) {
+            continue;
+        }
+        let step_result: Result<()> = (|| {
+            if let Some(parent) = entry.path.parent() {
+                create_dirs_tracked(parent, &mut created_dirs)?;
+            }
+            writer(&entry.path, &entry.new_bytes)?;
+            Ok(())
+        })();
+        if let Err(err) = step_result {
+            rollback(staged, &written_indices, &created_dirs);
+            return Err(err);
+        }
+        written_indices.push(index);
+    }
+
+    Ok(!written_indices.is_empty())
+}
+
+fn rollback(staged: &[StagedWrite], written_indices: &[usize], created_dirs: &[PathBuf]) {
+    for &index in written_indices.iter().rev() {
+        let entry = &staged[index];
+        match &entry.original {
+            Some(old_bytes) => {
+                let _ = write_atomic(&entry.path, old_bytes);
+            }
+            None => {
+                let _ = fs::remove_file(&entry.path);
+            }
+        }
+    }
+    for dir in created_dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+fn installed_clauses(contracts: &ContractSet) -> Vec<(ClauseKind, &str, &str)> {
+    let by_kind = |kind| {
+        contracts
+            .clauses
+            .iter()
+            .filter(move |c| c.kind() == kind && c.status() != ClauseStatus::Candidate)
+            .map(move |c| (kind, c.text(), c.id.as_str()))
+    };
+    by_kind(ClauseKind::Requires)
+        .chain(by_kind(ClauseKind::Ensures))
+        .collect()
+}
+
+fn expected_clause_lines(contracts: &ContractSet) -> Vec<String> {
+    installed_clauses(contracts)
+        .into_iter()
+        .map(|(kind, text, _)| format!("    {} {{ {text} }}", kind.as_str()))
+        .collect()
+}
+
+fn installed_clause_ids(contracts: &ContractSet) -> Vec<String> {
+    installed_clauses(contracts)
+        .into_iter()
+        .map(|(_, _, id)| id.to_owned())
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Strict `pub fn NAME` parser & clause-only rewriter for `port/src/lib.rt`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct LineSpan<'a> {
+    start: usize,
+    end_with_newline: usize,
+    text: &'a str,
+}
+
+#[derive(Debug)]
+struct ParsedTargetFn {
+    header_start: usize,
+    header_sig: String,
+    clause_lines: Vec<String>,
+    body_start: usize,
+}
+
+fn split_lines(source: &str) -> Vec<LineSpan<'_>> {
+    let mut lines = Vec::new();
+    let mut offset = 0usize;
+    while offset < source.len() {
+        let rest = &source[offset..];
+        let (text, next_offset) = match rest.find('\n') {
+            Some(nl) => (&rest[..nl], offset + nl + 1),
+            None => (rest, source.len()),
+        };
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        lines.push(LineSpan {
+            start: offset,
+            end_with_newline: next_offset,
+            text,
+        });
+        offset = next_offset;
+    }
+    lines
+}
+
+#[derive(Default)]
+struct LexState {
+    block_comment_depth: usize,
+    in_string: bool,
+    raw_string_hashes: Option<usize>,
+}
+
+impl LexState {
+    fn is_top_level(&self) -> bool {
+        self.block_comment_depth == 0 && !self.in_string && self.raw_string_hashes.is_none()
+    }
+
+    fn advance_line(&mut self, line: &str) {
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if self.block_comment_depth > 0 {
+                if bytes.get(i..i + 2) == Some(b"/*") {
+                    self.block_comment_depth += 1;
+                    i += 2;
+                } else if bytes.get(i..i + 2) == Some(b"*/") {
+                    self.block_comment_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(hashes) = self.raw_string_hashes {
+                if bytes[i] == b'"'
+                    && bytes[i + 1..]
+                        .get(..hashes)
+                        .is_some_and(|slice| slice.iter().all(|&b| b == b'#'))
+                {
+                    self.raw_string_hashes = None;
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if self.in_string {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    self.in_string = false;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if bytes.get(i..i + 2) == Some(b"//") {
+                break;
+            }
+            if bytes.get(i..i + 2) == Some(b"/*") {
+                self.block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            // Raw string literal: r"...", r#"..."#, br"...", cr#"...".
+            let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
+            if !prev_is_ident {
+                let prefix_len = usize::from(matches!(bytes[i], b'b' | b'c'));
+                if bytes.get(i + prefix_len) == Some(&b'r') {
+                    let after_r = i + prefix_len + 1;
+                    let hashes = bytes[after_r..].iter().take_while(|&&b| b == b'#').count();
+                    if bytes.get(after_r + hashes) == Some(&b'"') {
+                        self.raw_string_hashes = Some(hashes);
+                        i = after_r + hashes + 1;
+                        continue;
+                    }
+                }
+            }
+            if bytes[i] == b'"' {
+                self.in_string = true;
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                // Skip char literals like `'"'` or `'\''` so they don't toggle string state.
+                if let Some(skip) = char_literal_len(&line[i..]) {
+                    i += skip;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn char_literal_len(rest: &str) -> Option<usize> {
+    let body = rest.strip_prefix('\'')?;
+    if let Some(escaped) = body.strip_prefix('\\') {
+        let mut chars = escaped.char_indices();
+        let (_, first) = chars.next()?;
+        let after_escape = if first == '\'' || first == '\\' || first == '"' {
+            1
+        } else {
+            escaped.find('\'')?
+        };
+        if escaped.as_bytes().get(after_escape) == Some(&b'\'') {
+            return Some(2 + after_escape + 1);
+        }
+        None
+    } else {
+        let ch = body.chars().next()?;
+        let len = ch.len_utf8();
+        if body.as_bytes().get(len) == Some(&b'\'') {
+            Some(1 + len + 1)
+        } else {
+            None
+        }
+    }
+}
+
+/// Checks if a top-level line declares `pub fn <func>` (with exact identifier boundary).
+fn starts_pub_fn(line: &str, func: &str) -> Option<usize> {
+    let after_pub = line.strip_prefix("pub fn ")?;
+    let after_name = after_pub.strip_prefix(func)?;
+    if after_name
+        .as_bytes()
+        .first()
+        .is_some_and(|&b| is_ident_byte(b))
+    {
+        return None;
+    }
+    Some("pub fn ".len() + func.len())
+}
+
+/// Validates a single-line `requires { ... }` or `ensures { ... }` clause between signature and `{`.
+fn is_valid_clause_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("requires") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("ensures") {
+        r
+    } else {
+        return false;
+    };
+    if !rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let braced = rest.trim_start();
+    if !braced.starts_with('{') || !braced.ends_with('}') {
+        return false;
+    }
+    // Verify the opening `{` matches the final `}` (rejecting `requires { a } ensures { b }` or `{ body }`).
+    let mut depth = 0usize;
+    for (idx, ch) in braced.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return idx + ch.len_utf8() == braced.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn parse_target_fn(source: &str, func: &str, expected_sig: &Sig) -> Result<ParsedTargetFn> {
+    let lines = split_lines(source);
+    let mut state = LexState::default();
+    let mut matches = Vec::new();
+
+    for (idx, line) in lines.iter().enumerate() {
+        if state.is_top_level()
+            && let Some(sig_offset) = starts_pub_fn(line.text, func)
+        {
+            matches.push((idx, sig_offset));
+        }
+        state.advance_line(line.text);
+    }
+
+    ensure!(
+        !matches.is_empty(),
+        "expected top-level `pub fn {func}(...) -> ...` in {WORKSPACE_DIR}/{PORT_LIB}"
+    );
+    ensure!(
+        matches.len() == 1,
+        "found multiple definitions of `pub fn {func}` in {WORKSPACE_DIR}/{PORT_LIB}"
+    );
+
+    let (header_idx, sig_offset) = matches[0];
+    let header_line = &lines[header_idx];
+    let after_name = &header_line.text[sig_offset..];
+    ensure!(
+        after_name.starts_with('('),
+        "unexpected function shape for `pub fn {func}`: expected `(` immediately after name"
+    );
+
+    let trimmed_after = after_name.trim_end();
+    let (sig_str, same_line_brace) = if let Some(before_brace) = trimmed_after.strip_suffix('{') {
+        (before_brace.trim_end(), true)
+    } else {
+        (trimmed_after, false)
+    };
+
+    let parsed_sig: Sig = sig_str.parse().map_err(|err| {
+        anyhow!(
+            "unexpected function shape for `pub fn {func}`: cannot parse signature {sig_str:?}: {err}"
+        )
+    })?;
+    ensure!(
+        parsed_sig == *expected_sig,
+        "signature of `pub fn {func}` ({parsed_sig}) does not match manifest ({expected_sig})"
+    );
+
+    let header_sig = format!("pub fn {func}{sig_str}");
+
+    let (clause_lines, body_start) = if same_line_brace {
+        (Vec::new(), header_line.end_with_newline)
+    } else {
+        let mut cursor = header_idx + 1;
+        let mut clauses = Vec::new();
+        let brace_idx = loop {
+            let Some(line) = lines.get(cursor) else {
+                bail!("unexpected function shape for `pub fn {func}`: missing opening `{{`");
+            };
+            if line.text.trim() == "{" {
+                break cursor;
+            }
+            ensure!(
+                is_valid_clause_line(line.text),
+                "unexpected function shape for `pub fn {func}`: unexpected line {:?} before `{{`",
+                line.text
+            );
+            clauses.push(line.text.to_owned());
+            cursor += 1;
+        };
+        (clauses, lines[brace_idx].end_with_newline)
+    };
+
+    ensure!(
+        !source[body_start..].trim().is_empty(),
+        "unexpected function shape for `pub fn {func}`: missing function body"
+    );
+
+    Ok(ParsedTargetFn {
+        header_start: header_line.start,
+        header_sig,
+        clause_lines,
+        body_start,
+    })
+}
+
+fn rewrite_port_clauses(
+    source: &str,
+    func: &str,
+    expected_sig: &Sig,
+    clause_lines: &[String],
+) -> Result<String> {
+    let parsed = parse_target_fn(source, func, expected_sig)?;
+    let mut out = String::with_capacity(source.len() + clause_lines.len() * 40);
+    out.push_str(&source[..parsed.header_start]);
+    out.push_str(&parsed.header_sig);
+    out.push('\n');
+    for line in clause_lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str("{\n");
+    out.push_str(&source[parsed.body_start..]);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use crate::cli::{Cli, ScaffoldArgs, dispatch};
+    use crate::model::{Clause, ProvedBuild};
+    use crate::scaffold;
+    use clap::Parser;
+
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            let target = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir_all(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    fn copy_example(name: &str) -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join(name);
+        copy_dir_all(&src, temp.path());
+        // Scaffold generated workspace files while preserving the example's contract-free port.
+        let global = Global {
+            dir: Some(temp.path().to_path_buf()),
+            worker: None,
+            json: false,
+        };
+        assert_eq!(
+            scaffold::run(&global, &ScaffoldArgs { force: false }).unwrap(),
+            EXIT_PASS
+        );
+        temp
+    }
+
+    fn write_candidates(dir: &Path, clauses: Vec<Clause>) {
+        let set = ContractSet {
+            clauses,
+            ..ContractSet::default()
+        };
+        set.save(&dir.join(CONTRACTS_FILE)).unwrap();
+    }
+
+    fn snapshot_tree(root: &Path) -> (Vec<String>, BTreeMap<String, Vec<u8>>) {
+        fn walk(
+            root: &Path,
+            dir: &Path,
+            dirs: &mut Vec<String>,
+            files: &mut BTreeMap<String, Vec<u8>>,
+        ) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .replace('\\', "/");
+                if entry.file_type().unwrap().is_dir() {
+                    dirs.push(rel);
+                    walk(root, &path, dirs, files);
+                } else {
+                    files.insert(rel, fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut dirs = Vec::new();
+        let mut files = BTreeMap::new();
+        walk(root, root, &mut dirs, &mut files);
+        dirs.sort();
+        (dirs, files)
+    }
+
+    #[test]
+    fn accept_installs_clauses_opt_in_guard_and_hashes_on_max() {
+        let temp = copy_example("max");
+        write_candidates(
+            temp.path(),
+            vec![
+                Clause::candidate("max_x_y", ClauseKind::Ensures, "result ≡ max x y", 256),
+                Clause::candidate("x_le_result", ClauseKind::Ensures, "x ≤ result", 256),
+            ],
+        );
+
+        let args = AcceptArgs {
+            ids: vec!["max_x_y".into()],
+            all: false,
+        };
+        let report = accept_project(temp.path(), &args).unwrap();
+        assert!(report.changed);
+        assert_eq!(report.installed_ids, vec!["max_x_y"]);
+
+        let lib = fs::read_to_string(temp.path().join(WORKSPACE_DIR).join(PORT_LIB)).unwrap();
+        assert_eq!(
+            lib,
+            concat!(
+                "//! Port of the Python `max` over two unsigned bytes.\n",
+                "\n",
+                "pub fn max(x: u8, y: u8) -> u8\n",
+                "    ensures { result ≡ max x y }\n",
+                "{\n",
+                "    if x < y { y } else { x }\n",
+                "}\n",
+            )
+        );
+
+        let proofs =
+            fs::read_to_string(temp.path().join(WORKSPACE_DIR).join(PORT_PROOFS_LIB)).unwrap();
+        assert_eq!(proofs, AUTO_LIB_ANTT);
+
+        let guard = fs::read_to_string(temp.path().join(WORKSPACE_DIR).join(GUARD_LIB)).unwrap();
+        assert!(guard.contains("if true {"));
+
+        let saved = ContractSet::load(temp.path()).unwrap();
+        assert_eq!(saved.clauses[0].status(), ClauseStatus::Accepted);
+        assert_eq!(saved.clauses[1].status(), ClauseStatus::Candidate);
+        assert_eq!(
+            saved.clauses_sha256.as_deref(),
+            Some(saved.accepted_clauses_sha256().as_str())
+        );
+        assert_eq!(
+            saved.specs_sha256.as_deref(),
+            Some(manifest::sha256(b"").as_str())
+        );
+
+        verify_frozen(temp.path()).unwrap();
+    }
+
+    #[test]
+    fn accept_on_div_updates_guard_with_requires() {
+        let temp = copy_example("div");
+        write_candidates(
+            temp.path(),
+            vec![
+                Clause::candidate("req_y_ne_0", ClauseKind::Requires, "y ≢ 0", 256),
+                Clause::candidate("result_le_x", ClauseKind::Ensures, "result ≤ x", 255),
+            ],
+        );
+
+        let args = AcceptArgs {
+            ids: Vec::new(),
+            all: true,
+        };
+        let report = accept_project(temp.path(), &args).unwrap();
+        assert!(report.changed);
+
+        let lib = fs::read_to_string(temp.path().join(WORKSPACE_DIR).join(PORT_LIB)).unwrap();
+        assert!(lib.contains("    requires { y ≢ 0 }\n    ensures { result ≤ x }\n{\n"));
+
+        let guard = fs::read_to_string(temp.path().join(WORKSPACE_DIR).join(GUARD_LIB)).unwrap();
+        assert!(guard.contains("if y != 0 {"), "{guard}");
+
+        verify_frozen(temp.path()).unwrap();
+    }
+
+    #[test]
+    fn rerun_changes_nothing_and_is_byte_identical() {
+        let temp = copy_example("max");
+        write_candidates(
+            temp.path(),
+            vec![Clause::candidate(
+                "max_x_y",
+                ClauseKind::Ensures,
+                "result ≡ max x y",
+                256,
+            )],
+        );
+
+        let args = AcceptArgs {
+            ids: Vec::new(),
+            all: true,
+        };
+        let first = accept_project(temp.path(), &args).unwrap();
+        assert!(first.changed);
+        let before = snapshot_tree(temp.path());
+
+        let second = accept_project(temp.path(), &args).unwrap();
+        assert!(!second.changed);
+        let after = snapshot_tree(temp.path());
+        assert_eq!(before, after);
+
+        // Rerunning after a clause was proved also preserves Proved status and bytes.
+        let mut set = ContractSet::load(temp.path()).unwrap();
+        let build = ProvedBuild::real_worker("real-build-1").unwrap();
+        set.clauses[0].mark_proved(&build).unwrap();
+        set.save(&temp.path().join(CONTRACTS_FILE)).unwrap();
+
+        let before_proved = snapshot_tree(temp.path());
+        let third = accept_project(temp.path(), &args).unwrap();
+        assert!(!third.changed);
+        assert_eq!(before_proved, snapshot_tree(temp.path()));
+        assert_eq!(
+            ContractSet::load(temp.path()).unwrap().clauses[0].status(),
+            ClauseStatus::Proved
+        );
+    }
+
+    #[test]
+    fn injected_write_failure_restores_tree_byte_identically() {
+        // Test failing on each of the 4 staged writes (lib.rt, Lib.antt, guard, contracts.toml).
+        for fail_on_write in 0..4 {
+            let temp = copy_example("div");
+            write_candidates(
+                temp.path(),
+                vec![Clause::candidate(
+                    "req_y_ne_0",
+                    ClauseKind::Requires,
+                    "y ≢ 0",
+                    256,
+                )],
+            );
+
+            let before = snapshot_tree(temp.path());
+            let mut calls = 0usize;
+            let result = accept_with_writer(
+                temp.path(),
+                &AcceptArgs {
+                    ids: Vec::new(),
+                    all: true,
+                },
+                |path, bytes| {
+                    let current = calls;
+                    calls += 1;
+                    if current == fail_on_write {
+                        bail!(
+                            "injected write failure at step {current} for {}",
+                            path.display()
+                        );
+                    }
+                    write_atomic(path, bytes)
+                },
+            );
+            assert!(result.is_err(), "step {fail_on_write} must fail");
+            let after = snapshot_tree(temp.path());
+            assert_eq!(
+                before, after,
+                "tree differed after injected failure at write step {fail_on_write}"
+            );
+        }
+    }
+
+    #[test]
+    fn unexpected_function_shapes_are_refused_with_exit_two() {
+        let bad_ports = [
+            // Missing `pub`
+            "fn max(x: u8, y: u8) -> u8 {\n    if x < y { y } else { x }\n}\n",
+            // Wrong name
+            "pub fn maximum(x: u8, y: u8) -> u8 {\n    if x < y { y } else { x }\n}\n",
+            // Wrong signature
+            "pub fn max(x: u16, y: u16) -> u16 {\n    if x < y { y } else { x }\n}\n",
+            // One-liner body on signature line
+            "pub fn max(x: u8, y: u8) -> u8 { if x < y { y } else { x } }\n",
+            // Multiline signature
+            "pub fn max(\n    x: u8,\n    y: u8,\n) -> u8 {\n    if x < y { y } else { x }\n}\n",
+            // Generics
+            "pub fn max<T>(x: u8, y: u8) -> u8 {\n    if x < y { y } else { x }\n}\n",
+            // Where clause
+            "pub fn max(x: u8, y: u8) -> u8\n    where u8: Copy\n{\n    if x < y { y } else { x }\n}\n",
+            // Duplicate definition
+            "pub fn max(x: u8, y: u8) -> u8 {\n    x\n}\npub fn max(x: u8, y: u8) -> u8 {\n    y\n}\n",
+            // Indented inside module
+            "mod inner {\n    pub fn max(x: u8, y: u8) -> u8 {\n        x\n    }\n}\n",
+            // Multiline clause
+            "pub fn max(x: u8, y: u8) -> u8\n    ensures {\n        result ≡ max x y\n    }\n{\n    if x < y { y } else { x }\n}\n",
+            // Missing body
+            "pub fn max(x: u8, y: u8) -> u8;\n",
+        ];
+
+        for bad in bad_ports {
+            let temp = copy_example("max");
+            write_candidates(
+                temp.path(),
+                vec![Clause::candidate(
+                    "max_x_y",
+                    ClauseKind::Ensures,
+                    "result ≡ max x y",
+                    256,
+                )],
+            );
+            fs::write(temp.path().join(WORKSPACE_DIR).join(PORT_LIB), bad).unwrap();
+            let before = snapshot_tree(temp.path());
+
+            let cli = Cli::try_parse_from([
+                "rattle-anything",
+                "-C",
+                temp.path().to_str().unwrap(),
+                "accept",
+                "--all",
+            ])
+            .unwrap();
+            assert_eq!(dispatch(&cli).unwrap(), EXIT_USAGE, "shape:\n{bad}");
+            assert_eq!(before, snapshot_tree(temp.path()), "shape:\n{bad}");
+        }
+    }
+
+    #[test]
+    fn verify_frozen_detects_edited_clause_and_edited_specs() {
+        let temp = copy_example("max");
+        let specs_dir = temp.path().join(WORKSPACE_DIR).join(PORT_SPECS_DIR);
+        fs::create_dir_all(&specs_dir).unwrap();
+        let spec_file = specs_dir.join("Lib.antt");
+        fs::write(&spec_file, "-- initial spec\n").unwrap();
+
+        write_candidates(
+            temp.path(),
+            vec![Clause::candidate(
+                "max_x_y",
+                ClauseKind::Ensures,
+                "result ≡ max x y",
+                256,
+            )],
+        );
+
+        // Before accept, verify_frozen must fail.
+        assert!(verify_frozen(temp.path()).is_err());
+
+        accept_project(
+            temp.path(),
+            &AcceptArgs {
+                ids: Vec::new(),
+                all: true,
+            },
+        )
+        .unwrap();
+        verify_frozen(temp.path()).unwrap();
+
+        // 1. Editing an accepted clause in lib.rt is detected.
+        let lib_path = temp.path().join(WORKSPACE_DIR).join(PORT_LIB);
+        let original_lib = fs::read_to_string(&lib_path).unwrap();
+        fs::write(
+            &lib_path,
+            original_lib.replace("result ≡ max x y", "result ≡ min x y"),
+        )
+        .unwrap();
+        assert!(verify_frozen(temp.path()).is_err());
+
+        // Adding a vacuous clause in lib.rt is detected.
+        fs::write(
+            &lib_path,
+            original_lib.replace(
+                "    ensures { result ≡ max x y }\n",
+                "    requires { 0 ≡ 1 }\n    ensures { result ≡ max x y }\n",
+            ),
+        )
+        .unwrap();
+        assert!(verify_frozen(temp.path()).is_err());
+
+        // Restore lib.rt -> passes again.
+        fs::write(&lib_path, &original_lib).unwrap();
+        verify_frozen(temp.path()).unwrap();
+
+        // 2. Editing a file in port/specs/ is detected.
+        fs::write(&spec_file, "-- modified spec\n").unwrap();
+        assert!(verify_frozen(temp.path()).is_err());
+
+        // Adding a new file in port/specs/ is detected.
+        fs::write(&spec_file, "-- initial spec\n").unwrap();
+        verify_frozen(temp.path()).unwrap();
+        let extra_spec = specs_dir.join("Extra.antt");
+        fs::write(&extra_spec, "-- extra\n").unwrap();
+        assert!(verify_frozen(temp.path()).is_err());
+        fs::remove_file(&extra_spec).unwrap();
+        verify_frozen(temp.path()).unwrap();
+
+        // 3. Editing contracts.toml clause text directly is detected.
+        let contracts_path = temp.path().join(CONTRACTS_FILE);
+        let original_contracts = fs::read_to_string(&contracts_path).unwrap();
+        fs::write(
+            &contracts_path,
+            original_contracts.replace("result ≡ max x y", "result ≡ x"),
+        )
+        .unwrap();
+        assert!(verify_frozen(temp.path()).is_err());
+    }
+
+    #[test]
+    fn ignores_pub_fn_inside_comments_and_strings() {
+        let temp = copy_example("max");
+        let lib_path = temp.path().join(WORKSPACE_DIR).join(PORT_LIB);
+        fs::write(
+            &lib_path,
+            concat!(
+                "//! Comment: pub fn max(x: u8, y: u8) -> u8 {\n",
+                "/*\n",
+                "pub fn max(x: u8, y: u8) -> u8 {\n",
+                "*/\n",
+                "#[total]\n",
+                "pub fn max(x: u8, y: u8) -> u8 {\n",
+                "    let _ = '\"';\n",
+                "    if x < y { y } else { x }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        write_candidates(
+            temp.path(),
+            vec![Clause::candidate(
+                "max_x_y",
+                ClauseKind::Ensures,
+                "result ≡ max x y",
+                256,
+            )],
+        );
+
+        accept_project(
+            temp.path(),
+            &AcceptArgs {
+                ids: Vec::new(),
+                all: true,
+            },
+        )
+        .unwrap();
+        verify_frozen(temp.path()).unwrap();
+        let updated = fs::read_to_string(&lib_path).unwrap();
+        assert!(updated.contains(
+            "#[total]\npub fn max(x: u8, y: u8) -> u8\n    ensures { result ≡ max x y }\n{\n"
+        ));
+    }
+
+    #[test]
+    fn adding_new_specs_file_after_accept_without_specs_dir_is_detected() {
+        let temp = copy_example("max");
+        write_candidates(
+            temp.path(),
+            vec![Clause::candidate(
+                "max_x_y",
+                ClauseKind::Ensures,
+                "result ≡ max x y",
+                256,
+            )],
+        );
+        accept_project(
+            temp.path(),
+            &AcceptArgs {
+                ids: Vec::new(),
+                all: true,
+            },
+        )
+        .unwrap();
+        verify_frozen(temp.path()).unwrap();
+
+        let specs_dir = temp.path().join(WORKSPACE_DIR).join(PORT_SPECS_DIR);
+        fs::create_dir_all(&specs_dir).unwrap();
+        fs::write(specs_dir.join("Injected.antt"), "-- planted\n").unwrap();
+        assert!(verify_frozen(temp.path()).is_err());
+    }
+
+    #[test]
+    fn preserves_existing_proofs_when_appending_auto_opt_in() {
+        let temp = copy_example("max");
+        let proofs_path = temp.path().join(WORKSPACE_DIR).join(PORT_PROOFS_LIB);
+        fs::create_dir_all(proofs_path.parent().unwrap()).unwrap();
+        fs::write(&proofs_path, "-- user proof file\npub my_lemma = refl\n").unwrap();
+        write_candidates(
+            temp.path(),
+            vec![Clause::candidate(
+                "max_x_y",
+                ClauseKind::Ensures,
+                "result ≡ max x y",
+                256,
+            )],
+        );
+
+        accept_project(
+            temp.path(),
+            &AcceptArgs {
+                ids: Vec::new(),
+                all: true,
+            },
+        )
+        .unwrap();
+        let proofs = fs::read_to_string(&proofs_path).unwrap();
+        assert!(proofs.contains("pub my_lemma = refl"));
+        assert!(proofs.contains(AUTO_LIB_ANTT));
+
+        // Rerun is still byte-identical.
+        let before = snapshot_tree(temp.path());
+        let rerun = accept_project(
+            temp.path(),
+            &AcceptArgs {
+                ids: Vec::new(),
+                all: true,
+            },
+        )
+        .unwrap();
+        assert!(!rerun.changed);
+        assert_eq!(before, snapshot_tree(temp.path()));
+    }
+
+    #[test]
+    fn rejects_bad_args_unknown_ids_and_untestable_requires_without_modifying_files() {
+        let temp = copy_example("div");
+        write_candidates(
+            temp.path(),
+            vec![
+                Clause::candidate("req_y_ne_0", ClauseKind::Requires, "y ≢ 0", 256),
+                Clause::candidate("opaque_req", ClauseKind::Requires, "specs.ok y", 256),
+            ],
+        );
+        let before = snapshot_tree(temp.path());
+
+        for bad_args in [
+            AcceptArgs {
+                ids: Vec::new(),
+                all: false,
+            },
+            AcceptArgs {
+                ids: vec!["req_y_ne_0".into()],
+                all: true,
+            },
+            AcceptArgs {
+                ids: vec!["no_such_id".into()],
+                all: false,
+            },
+            AcceptArgs {
+                ids: vec!["opaque_req".into()],
+                all: false,
+            },
+        ] {
+            assert!(accept_project(temp.path(), &bad_args).is_err());
+            assert_eq!(before, snapshot_tree(temp.path()));
+        }
+    }
+
+    #[test]
+    fn accepting_additional_clause_demotes_previously_proved_clause() {
+        let temp = copy_example("max");
+        write_candidates(
+            temp.path(),
+            vec![
+                Clause::candidate("max_x_y", ClauseKind::Ensures, "result ≡ max x y", 256),
+                Clause::candidate("x_le_result", ClauseKind::Ensures, "x ≤ result", 256),
+            ],
+        );
+
+        accept_project(
+            temp.path(),
+            &AcceptArgs {
+                ids: vec!["max_x_y".into()],
+                all: false,
+            },
+        )
+        .unwrap();
+        let mut set = ContractSet::load(temp.path()).unwrap();
+        let build = ProvedBuild::real_worker("real-build-7").unwrap();
+        set.clauses[0].mark_proved(&build).unwrap();
+        set.save(&temp.path().join(CONTRACTS_FILE)).unwrap();
+
+        accept_project(
+            temp.path(),
+            &AcceptArgs {
+                ids: vec!["x_le_result".into()],
+                all: false,
+            },
+        )
+        .unwrap();
+
+        let reloaded = ContractSet::load(temp.path()).unwrap();
+        assert_eq!(reloaded.clauses[0].status(), ClauseStatus::Accepted);
+        assert_eq!(reloaded.clauses[1].status(), ClauseStatus::Accepted);
+        verify_frozen(temp.path()).unwrap();
+    }
 }

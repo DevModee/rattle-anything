@@ -1,7 +1,944 @@
-//! Stub: not implemented yet.
+//! Proved and trial builds, open-goal parsing, and verified clause promotion.
 
-use crate::cli::{Global, ProveArgs, not_implemented};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
-pub fn run(_g: &Global, _a: &ProveArgs) -> anyhow::Result<i32> {
-    not_implemented("prove")
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+
+use crate::cli::{EXIT_FAIL, EXIT_PASS, EXIT_USAGE, EXIT_WORKER, Global, ProveArgs};
+use crate::contract;
+use crate::manifest::{Checked, Manifest, WorkerKind, load_worker};
+use crate::model::{CONTRACTS_FILE, ClauseStatus, ContractSet, ProvedBuild};
+use crate::report::{NOT_PROVED, SIMULATED, TRIAL, Verification};
+use crate::scaffold::WORKSPACE_DIR;
+use crate::toolchain::{self, BuildMode, Toolchain, WorkerUnavailable};
+
+/// One open proof goal parsed from a Rattle build log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OpenGoal {
+    /// Trimmed header line identifying the open goal.
+    pub header: String,
+    /// Goal identifier extracted from the header, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Indented diagnostic context lines printed beneath the header.
+    pub details: Vec<String>,
+}
+
+/// Summary of a `prove` run for human and JSON output.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProveReport {
+    /// Human-readable worker description.
+    pub worker: String,
+    /// Verification outcome of this invocation.
+    pub verification: Verification,
+    /// Bazel checked-proof setting, when a real worker ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked: Option<Checked>,
+    /// Prefix filter when invoked with `--only` (trial mode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only: Option<String>,
+    /// Whether the underlying build exited successfully.
+    pub build_ok: bool,
+    /// Number of clauses marked `proved` by this run (always 0 for fake and trial builds).
+    pub proved_clauses: usize,
+    /// Open goals extracted from the build log.
+    pub open_goals: Vec<OpenGoal>,
+    /// Raw build log, included when the build failed.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub log: String,
+    /// Required honesty notices.
+    pub honesty: Vec<&'static str>,
+}
+
+impl ProveReport {
+    /// Writes a human-readable or JSON report followed by a trailing newline.
+    pub fn write(&self, mut writer: impl Write, json: bool) -> io::Result<()> {
+        if json {
+            serde_json::to_writer(&mut writer, self)?;
+            return writeln!(writer);
+        }
+
+        writeln!(writer, "{}", self.worker)?;
+        if let Some(only) = &self.only {
+            writeln!(writer, "trial: {only}")?;
+        }
+        writeln!(writer, "verification: {}", self.verification)?;
+        if let Some(checked) = self.checked {
+            writeln!(writer, "checked: {}", checked.as_str())?;
+        }
+        if self.verification == Verification::Proved {
+            writeln!(writer, "proved clauses: {}", self.proved_clauses)?;
+        }
+        if !self.open_goals.is_empty() {
+            writeln!(writer, "open goals ({}):", self.open_goals.len())?;
+            for goal in &self.open_goals {
+                writeln!(writer, "  {}", goal.header)?;
+                for detail in &goal.details {
+                    writeln!(writer, "  {detail}")?;
+                }
+            }
+        } else if !self.build_ok && !self.log.trim().is_empty() {
+            writeln!(writer, "build log:")?;
+            for line in self.log.lines() {
+                writeln!(writer, "  {line}")?;
+            }
+        }
+        for notice in &self.honesty {
+            writeln!(writer, "{notice}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Implements the `prove` subcommand.
+pub fn run(g: &Global, a: &ProveArgs) -> Result<i32> {
+    let dir = g
+        .dir
+        .as_deref()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    if let Err(err) = Manifest::load(&dir) {
+        eprintln!("error: {err:#}");
+        return Ok(EXIT_USAGE);
+    }
+
+    if let Some(only) = &a.only
+        && let Err(err) = validate_only_prefix(only)
+    {
+        eprintln!("error: {err:#}");
+        return Ok(EXIT_USAGE);
+    }
+
+    let workspace = dir.join(WORKSPACE_DIR);
+    if !workspace.is_dir() {
+        eprintln!(
+            "error: {} not found; run `rattle-anything scaffold` first",
+            workspace.display()
+        );
+        return Ok(EXIT_USAGE);
+    }
+
+    let resolved = match load_worker(&dir, g.worker.as_deref()) {
+        Ok(worker) => worker,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            return Ok(EXIT_USAGE);
+        }
+    };
+
+    let toolchain = match toolchain::for_worker(&resolved.config) {
+        Ok(tc) => tc,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            return Ok(EXIT_USAGE);
+        }
+    };
+
+    let worker_display = resolved.to_string();
+    match prove_with_toolchain(&dir, resolved.config.kind, &worker_display, &*toolchain, a) {
+        Ok((report, exit_code)) => {
+            report
+                .write(io::stdout().lock(), g.json)
+                .context("writing prove report")?;
+            Ok(exit_code)
+        }
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            if is_worker_unavailable(&err) {
+                Ok(EXIT_WORKER)
+            } else {
+                Ok(EXIT_FAIL)
+            }
+        }
+    }
+}
+
+/// Runs `prove` against an explicit [`Toolchain`] implementation.
+///
+/// Only a full `BuildMode::Proved` build whose [`BuildReport::real_proved`](crate::toolchain::BuildReport::real_proved)
+/// flag is true on a non-fake worker may mark accepted clauses `proved`.
+pub fn prove_with_toolchain(
+    dir: &Path,
+    worker_kind: WorkerKind,
+    worker_display: &str,
+    toolchain: &dyn Toolchain,
+    args: &ProveArgs,
+) -> Result<(ProveReport, i32)> {
+    let mode = match &args.only {
+        Some(only) => {
+            validate_only_prefix(only)?;
+            BuildMode::Trial { only: only.clone() }
+        }
+        None => BuildMode::Proved,
+    };
+
+    // Before a full proved build, refuse to proceed if frozen contracts have been tampered with.
+    let contracts_path = dir.join(CONTRACTS_FILE);
+    if mode == BuildMode::Proved && contracts_path.exists() {
+        let existing = ContractSet::load(dir)?;
+        let has_installed_or_frozen = existing.clauses_sha256.is_some()
+            || existing.specs_sha256.is_some()
+            || existing
+                .clauses
+                .iter()
+                .any(|c| c.status() != ClauseStatus::Candidate);
+        if has_installed_or_frozen {
+            contract::verify_frozen(dir)?;
+        }
+    }
+
+    let workspace = dir.join(WORKSPACE_DIR);
+    let mut staged = toolchain.stage(&workspace)?;
+    let build_report = staged.build(mode.clone())?;
+
+    let open_goals = if !build_report.log.is_empty() {
+        parse_open_goals(&build_report.log)
+    } else {
+        parse_open_goals(&build_report.open_goals)
+    };
+
+    // Strictly gate `Clause::mark_proved` on a real-worker full proved build.
+    let real_proved =
+        mode == BuildMode::Proved && worker_kind != WorkerKind::Fake && build_report.real_proved;
+
+    let mut proved_clauses = 0usize;
+    if real_proved {
+        if contracts_path.exists() {
+            let mut contracts = ContractSet::load(dir)?;
+            let has_installed = contracts
+                .clauses
+                .iter()
+                .any(|c| c.status() != ClauseStatus::Candidate);
+            if has_installed {
+                contract::verify_frozen(dir)?;
+                let proved_build = ProvedBuild::real_worker(&build_report.build_id)?;
+                for clause in &mut contracts.clauses {
+                    if clause.status() != ClauseStatus::Candidate {
+                        clause.mark_proved(&proved_build)?;
+                        proved_clauses += 1;
+                    }
+                }
+                contracts.save(&contracts_path)?;
+            }
+        }
+    } else if mode == BuildMode::Proved
+        && worker_kind != WorkerKind::Fake
+        && !build_report.success
+        && contracts_path.exists()
+    {
+        // A real proved build failed: demote any previously proved clauses back to accepted.
+        let mut contracts = ContractSet::load(dir)?;
+        let had_proved = contracts
+            .clauses
+            .iter()
+            .any(|c| c.status() == ClauseStatus::Proved);
+        if had_proved {
+            for clause in &mut contracts.clauses {
+                clause.demote();
+            }
+            contracts.save(&contracts_path)?;
+        }
+    }
+
+    let verification = match &mode {
+        BuildMode::Trial { .. } => Verification::Trial,
+        BuildMode::Proved if real_proved => Verification::Proved,
+        BuildMode::Proved if worker_kind == WorkerKind::Fake && build_report.success => {
+            Verification::Simulated
+        }
+        _ => Verification::Failed,
+    };
+
+    let mut honesty = Vec::new();
+    match verification {
+        Verification::Trial => honesty.push(TRIAL),
+        Verification::Simulated => honesty.push(SIMULATED),
+        Verification::Failed if worker_kind == WorkerKind::Fake => honesty.push(SIMULATED),
+        Verification::Proved | Verification::Failed => {}
+    }
+    honesty.push(NOT_PROVED);
+
+    let exit_code = if build_report.success {
+        EXIT_PASS
+    } else {
+        EXIT_FAIL
+    };
+
+    let report = ProveReport {
+        worker: worker_display.to_owned(),
+        verification,
+        checked: build_report.checked,
+        only: args.only.clone(),
+        build_ok: build_report.success,
+        proved_clauses,
+        open_goals,
+        log: if build_report.success {
+            String::new()
+        } else {
+            build_report.log
+        },
+        honesty,
+    };
+
+    Ok((report, exit_code))
+}
+
+fn validate_only_prefix(only: &str) -> Result<()> {
+    ensure!(
+        !only.is_empty()
+            && only
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+        "invalid --only prefix {only:?}: expected ASCII letters, digits or '_'"
+    );
+    Ok(())
+}
+
+fn is_worker_unavailable(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<WorkerUnavailable>())
+}
+
+/// Parses open proof goals and their indented diagnostic context from a build log.
+///
+/// Open goals are reported verbatim and never synthesized.
+pub fn parse_open_goals(log: &str) -> Vec<OpenGoal> {
+    let mut goals = Vec::new();
+    let mut current: Option<(usize, OpenGoal)> = None;
+
+    for line in log.lines() {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+
+        if let Some(name) = match_goal_header(trimmed) {
+            if let Some((_, goal)) = current.take() {
+                goals.push(goal);
+            }
+            current = Some((
+                indent,
+                OpenGoal {
+                    header: trimmed.to_owned(),
+                    name,
+                    details: Vec::new(),
+                },
+            ));
+            continue;
+        }
+
+        if let Some((header_indent, ref mut goal)) = current {
+            if trimmed.is_empty() {
+                let (_, finished) = current.take().expect("current is Some");
+                goals.push(finished);
+            } else if indent > header_indent {
+                goal.details.push(line.to_owned());
+            } else {
+                let (_, finished) = current.take().expect("current is Some");
+                goals.push(finished);
+            }
+        }
+    }
+
+    if let Some((_, goal)) = current {
+        goals.push(goal);
+    }
+
+    goals
+}
+
+fn match_goal_header(trimmed: &str) -> Option<Option<String>> {
+    let lower = trimmed.to_ascii_lowercase();
+    for marker in [
+        "open goal",
+        "unproved goal",
+        "unsolved goal",
+        "goal:",
+        "goal ",
+    ] {
+        let pos = if lower.starts_with(marker) {
+            Some(0)
+        } else {
+            lower
+                .find(&format!(" {marker}"))
+                .map(|idx| idx + 1)
+                .filter(|&idx| {
+                    // Only accept a marker after a diagnostic prefix (e.g. `error: open goal ...`).
+                    let prefix = lower[..idx].trim_end();
+                    prefix.ends_with(':') || prefix.ends_with(']')
+                })
+        };
+        if let Some(start) = pos {
+            let after_marker = &trimmed[start + marker.len()..];
+            let name = extract_goal_name(after_marker);
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn extract_goal_name(after_marker: &str) -> Option<String> {
+    let rest = after_marker
+        .trim_start()
+        .strip_prefix(':')
+        .unwrap_or(after_marker)
+        .trim_start();
+    let token = rest
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c: char| matches!(c, ':' | '`' | '\'' | '"' | ',' | ';'));
+    if !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        Some(token.to_owned())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+
+    use crate::cli::{AcceptArgs, Cli, ScaffoldArgs, dispatch};
+    use crate::contract::accept_project;
+    use crate::model::{Clause, ClauseKind, ScalarType};
+    use crate::scaffold;
+    use crate::toolchain::{BuildReport, PortOutcome, Staged};
+    use clap::Parser;
+
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            let target = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir_all(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    fn prepared_example(name: &str, clauses: Vec<Clause>) -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join(name);
+        copy_dir_all(&src, temp.path());
+        let global = Global {
+            dir: Some(temp.path().to_path_buf()),
+            worker: None,
+            json: false,
+        };
+        assert_eq!(
+            scaffold::run(&global, &ScaffoldArgs { force: false }).unwrap(),
+            EXIT_PASS
+        );
+        let set = ContractSet {
+            clauses,
+            ..ContractSet::default()
+        };
+        set.save(&temp.path().join(CONTRACTS_FILE)).unwrap();
+        accept_project(
+            temp.path(),
+            &AcceptArgs {
+                ids: Vec::new(),
+                all: true,
+            },
+        )
+        .unwrap();
+        temp
+    }
+
+    #[test]
+    fn parses_open_goals_from_canned_build_log() {
+        let log = concat!(
+            "INFO: Analyzed target //harness:harness (0 packages loaded, 2 targets configured).\n",
+            "ERROR: /work/port/BUILD.bazel:5:15: Checking proofs for //port:port failed: (Exit 1)\n",
+            "open goal: max-returns\n",
+            "  known:\n",
+            "    args.x : ℕ\n",
+            "    args.y : ℕ\n",
+            "  want: (if x < y then y else x) ≡ min x y\n",
+            "\n",
+            "error: unproved goal div-nonzero_div-q\n",
+            "  at port/src/lib.rt:5:5\n",
+            "  ⊢ args.y ≢ 0\n",
+            "Goal max-returns-clause-bounds:\n",
+            "  want: args.x ≤ result\n",
+            "Target //harness:harness failed to build\n",
+        );
+
+        let goals = parse_open_goals(log);
+        assert_eq!(goals.len(), 3);
+
+        assert_eq!(goals[0].header, "open goal: max-returns");
+        assert_eq!(goals[0].name.as_deref(), Some("max-returns"));
+        assert_eq!(
+            goals[0].details,
+            vec![
+                "  known:",
+                "    args.x : ℕ",
+                "    args.y : ℕ",
+                "  want: (if x < y then y else x) ≡ min x y",
+            ]
+        );
+
+        assert_eq!(goals[1].header, "error: unproved goal div-nonzero_div-q");
+        assert_eq!(goals[1].name.as_deref(), Some("div-nonzero_div-q"));
+        assert_eq!(
+            goals[1].details,
+            vec!["  at port/src/lib.rt:5:5", "  ⊢ args.y ≢ 0"]
+        );
+
+        assert_eq!(goals[2].header, "Goal max-returns-clause-bounds:");
+        assert_eq!(goals[2].name.as_deref(), Some("max-returns-clause-bounds"));
+        assert_eq!(goals[2].details, vec!["  want: args.x ≤ result"]);
+
+        // Also matches the indented format used in toolchain diagnostics.
+        let indented = "INFO: building\n  goal returns, line 2 : result is bounded\n    where a = args.a\nERROR: Build failed\n";
+        let indented_goals = parse_open_goals(indented);
+        assert_eq!(indented_goals.len(), 1);
+        assert_eq!(indented_goals[0].name.as_deref(), Some("returns"));
+        assert_eq!(indented_goals[0].details, vec!["    where a = args.a"]);
+
+        assert!(parse_open_goals("INFO: Build completed successfully.\n").is_empty());
+    }
+
+    #[test]
+    fn fake_toolchain_never_marks_proved_and_reports_simulated_on_max_and_div() {
+        for (name, clauses) in [
+            (
+                "max",
+                vec![Clause::candidate(
+                    "max_x_y",
+                    ClauseKind::Ensures,
+                    "result ≡ max x y",
+                    256,
+                )],
+            ),
+            (
+                "div",
+                vec![Clause::candidate(
+                    "req_y_ne_0",
+                    ClauseKind::Requires,
+                    "y ≢ 0",
+                    256,
+                )],
+            ),
+        ] {
+            let temp = prepared_example(name, clauses);
+            let before_contracts = fs::read_to_string(temp.path().join(CONTRACTS_FILE)).unwrap();
+
+            let resolved = load_worker(temp.path(), Some("fake")).unwrap();
+            let tc = toolchain::for_worker(&resolved.config).unwrap();
+            let (report, exit_code) = prove_with_toolchain(
+                temp.path(),
+                resolved.config.kind,
+                &resolved.to_string(),
+                &*tc,
+                &ProveArgs { only: None },
+            )
+            .unwrap();
+
+            assert_eq!(exit_code, EXIT_PASS, "{name}");
+            assert_eq!(report.verification, Verification::Simulated, "{name}");
+            assert_eq!(report.proved_clauses, 0, "{name}");
+            assert_eq!(report.checked, None, "{name}");
+            assert_eq!(report.honesty, vec![SIMULATED, NOT_PROVED], "{name}");
+
+            let mut text = Vec::new();
+            report.write(&mut text, false).unwrap();
+            let text = String::from_utf8(text).unwrap();
+            assert!(text.contains(SIMULATED), "{text}");
+            assert!(text.contains(NOT_PROVED), "{text}");
+            assert!(text.contains("verification: simulated"), "{text}");
+
+            // contracts.toml must remain untouched and never become Proved.
+            let after_contracts = fs::read_to_string(temp.path().join(CONTRACTS_FILE)).unwrap();
+            assert_eq!(before_contracts, after_contracts, "{name}");
+            let loaded = ContractSet::load(temp.path()).unwrap();
+            assert!(
+                loaded
+                    .clauses
+                    .iter()
+                    .all(|c| c.status() == ClauseStatus::Accepted),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_flag_runs_trial_and_reports_trial_without_touching_status() {
+        for (name, prefix, clauses) in [
+            (
+                "max",
+                "max",
+                vec![Clause::candidate(
+                    "max_x_y",
+                    ClauseKind::Ensures,
+                    "result ≡ max x y",
+                    256,
+                )],
+            ),
+            (
+                "div",
+                "div",
+                vec![Clause::candidate(
+                    "req_y_ne_0",
+                    ClauseKind::Requires,
+                    "y ≢ 0",
+                    256,
+                )],
+            ),
+        ] {
+            let temp = prepared_example(name, clauses);
+            let before_contracts = fs::read_to_string(temp.path().join(CONTRACTS_FILE)).unwrap();
+
+            let resolved = load_worker(temp.path(), Some("fake")).unwrap();
+            let tc = toolchain::for_worker(&resolved.config).unwrap();
+            let (report, exit_code) = prove_with_toolchain(
+                temp.path(),
+                resolved.config.kind,
+                &resolved.to_string(),
+                &*tc,
+                &ProveArgs {
+                    only: Some(prefix.into()),
+                },
+            )
+            .unwrap();
+
+            assert_eq!(exit_code, EXIT_PASS, "{name}");
+            assert_eq!(report.verification, Verification::Trial, "{name}");
+            assert_eq!(report.only.as_deref(), Some(prefix), "{name}");
+            assert_eq!(report.proved_clauses, 0, "{name}");
+            assert_eq!(report.honesty, vec![TRIAL, NOT_PROVED], "{name}");
+
+            let mut text = Vec::new();
+            report.write(&mut text, false).unwrap();
+            let text = String::from_utf8(text).unwrap();
+            assert!(text.contains(TRIAL), "{text}");
+            assert!(text.contains(NOT_PROVED), "{text}");
+            assert!(text.contains("verification: trial"), "{text}");
+
+            let after_contracts = fs::read_to_string(temp.path().join(CONTRACTS_FILE)).unwrap();
+            assert_eq!(before_contracts, after_contracts, "{name}");
+        }
+    }
+
+    struct MockToolchain {
+        seen_modes: Arc<Mutex<Vec<BuildMode>>>,
+        response: BuildReportTemplate,
+    }
+
+    #[derive(Clone)]
+    struct BuildReportTemplate {
+        success: bool,
+        log: String,
+        real_proved: bool,
+        build_id: String,
+        checked: Option<Checked>,
+    }
+
+    struct MockStaged {
+        seen_modes: Arc<Mutex<Vec<BuildMode>>>,
+        response: BuildReportTemplate,
+    }
+
+    impl Toolchain for MockToolchain {
+        fn stage(&self, _workspace: &Path) -> Result<Box<dyn Staged>> {
+            Ok(Box::new(MockStaged {
+                seen_modes: Arc::clone(&self.seen_modes),
+                response: self.response.clone(),
+            }))
+        }
+    }
+
+    impl Staged for MockStaged {
+        fn build(&mut self, mode: BuildMode) -> Result<BuildReport> {
+            self.seen_modes.lock().unwrap().push(mode.clone());
+            Ok(BuildReport {
+                success: self.response.success,
+                open_goals: String::new(),
+                log: self.response.log.clone(),
+                real_proved: self.response.real_proved && mode == BuildMode::Proved,
+                build_id: self.response.build_id.clone(),
+                checked: self.response.checked,
+            })
+        }
+
+        fn run_cases(&self, _lines: &[String], _result: ScalarType) -> Result<Vec<PortOutcome>> {
+            unreachable!("prove does not replay cases")
+        }
+    }
+
+    #[test]
+    fn real_proved_build_marks_clauses_proved_and_failed_real_build_demotes() {
+        let temp = prepared_example(
+            "max",
+            vec![Clause::candidate(
+                "max_x_y",
+                ClauseKind::Ensures,
+                "result ≡ max x y",
+                256,
+            )],
+        );
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mock_ok = MockToolchain {
+            seen_modes: Arc::clone(&seen),
+            response: BuildReportTemplate {
+                success: true,
+                log: String::new(),
+                real_proved: true,
+                build_id: "real-stage-42".into(),
+                checked: Some(Checked::Off),
+            },
+        };
+
+        let (report, exit_code) = prove_with_toolchain(
+            temp.path(),
+            WorkerKind::Local,
+            "worker: local (from --worker)",
+            &mock_ok,
+            &ProveArgs { only: None },
+        )
+        .unwrap();
+        assert_eq!(exit_code, EXIT_PASS);
+        assert_eq!(report.verification, Verification::Proved);
+        assert_eq!(report.checked, Some(Checked::Off));
+        assert_eq!(report.proved_clauses, 1);
+        assert_eq!(*seen.lock().unwrap(), vec![BuildMode::Proved]);
+
+        let loaded = ContractSet::load(temp.path()).unwrap();
+        assert_eq!(loaded.clauses[0].status(), ClauseStatus::Proved);
+
+        // Trial build on the real worker must NOT demote or alter the Proved status.
+        let mock_trial = MockToolchain {
+            seen_modes: Arc::clone(&seen),
+            response: BuildReportTemplate {
+                success: false,
+                log: "open goal: max-returns\n  want: x ≤ result\n".into(),
+                real_proved: false,
+                build_id: "trial-1".into(),
+                checked: Some(Checked::Off),
+            },
+        };
+        let (trial_report, trial_exit) = prove_with_toolchain(
+            temp.path(),
+            WorkerKind::Local,
+            "worker: local (from --worker)",
+            &mock_trial,
+            &ProveArgs {
+                only: Some("max".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(trial_exit, EXIT_FAIL);
+        assert_eq!(trial_report.verification, Verification::Trial);
+        assert_eq!(trial_report.open_goals.len(), 1);
+        assert_eq!(
+            ContractSet::load(temp.path()).unwrap().clauses[0].status(),
+            ClauseStatus::Proved
+        );
+
+        // A failed full real build demotes previously Proved clauses back to Accepted and reports open goals.
+        let mock_fail = MockToolchain {
+            seen_modes: Arc::clone(&seen),
+            response: BuildReportTemplate {
+                success: false,
+                log: "open goal: max-returns\n  want: result ≡ min x y\n".into(),
+                real_proved: false,
+                build_id: "real-stage-43".into(),
+                checked: Some(Checked::Off),
+            },
+        };
+        let (fail_report, fail_exit) = prove_with_toolchain(
+            temp.path(),
+            WorkerKind::Local,
+            "worker: local (from --worker)",
+            &mock_fail,
+            &ProveArgs { only: None },
+        )
+        .unwrap();
+        assert_eq!(fail_exit, EXIT_FAIL);
+        assert_eq!(fail_report.verification, Verification::Failed);
+        assert_eq!(fail_report.proved_clauses, 0);
+        assert_eq!(fail_report.open_goals.len(), 1);
+        assert_eq!(
+            fail_report.open_goals[0].name.as_deref(),
+            Some("max-returns")
+        );
+        assert_eq!(
+            ContractSet::load(temp.path()).unwrap().clauses[0].status(),
+            ClauseStatus::Accepted
+        );
+    }
+
+    #[test]
+    fn prove_refuses_tampered_frozen_clause_before_marking_proved() {
+        let temp = prepared_example(
+            "max",
+            vec![Clause::candidate(
+                "max_x_y",
+                ClauseKind::Ensures,
+                "result ≡ max x y",
+                256,
+            )],
+        );
+        let lib_path = temp.path().join(WORKSPACE_DIR).join(scaffold::PORT_LIB);
+        let text = fs::read_to_string(&lib_path).unwrap();
+        fs::write(
+            &lib_path,
+            text.replace("result ≡ max x y", "result ≡ result"),
+        )
+        .unwrap();
+
+        let mock_ok = MockToolchain {
+            seen_modes: Arc::new(Mutex::new(Vec::new())),
+            response: BuildReportTemplate {
+                success: true,
+                log: String::new(),
+                real_proved: true,
+                build_id: "real-stage-99".into(),
+                checked: Some(Checked::Off),
+            },
+        };
+        let err = prove_with_toolchain(
+            temp.path(),
+            WorkerKind::Local,
+            "worker: local (from --worker)",
+            &mock_ok,
+            &ProveArgs { only: None },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("do not match frozen"));
+        assert_eq!(
+            ContractSet::load(temp.path()).unwrap().clauses[0].status(),
+            ClauseStatus::Accepted
+        );
+    }
+
+    #[test]
+    fn cli_dispatch_runs_prove_on_fake_worker_in_json_and_text_modes() {
+        let temp = prepared_example(
+            "max",
+            vec![Clause::candidate(
+                "max_x_y",
+                ClauseKind::Ensures,
+                "result ≡ max x y",
+                256,
+            )],
+        );
+
+        for args in [
+            vec![
+                "rattle-anything",
+                "-C",
+                temp.path().to_str().unwrap(),
+                "--worker",
+                "fake",
+                "prove",
+            ],
+            vec![
+                "rattle-anything",
+                "-C",
+                temp.path().to_str().unwrap(),
+                "--worker",
+                "fake",
+                "--json",
+                "prove",
+                "--only",
+                "max",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(dispatch(&cli).unwrap(), EXIT_PASS);
+        }
+
+        // Invalid `--only` prefix exits 2.
+        let cli = Cli::try_parse_from([
+            "rattle-anything",
+            "-C",
+            temp.path().to_str().unwrap(),
+            "--worker",
+            "fake",
+            "prove",
+            "--only",
+            "bad-prefix!",
+        ])
+        .unwrap();
+        assert_eq!(dispatch(&cli).unwrap(), EXIT_USAGE);
+    }
+
+    #[test]
+    fn unavailable_worker_exits_three_and_checked_take_is_reported() {
+        let temp = prepared_example(
+            "max",
+            vec![Clause::candidate(
+                "max_x_y",
+                ClauseKind::Ensures,
+                "result ≡ max x y",
+                256,
+            )],
+        );
+
+        // Configure a local worker pointing at a missing rattle_root -> WorkerUnavailable (exit 3).
+        let manifest_path = temp.path().join(crate::manifest::MANIFEST_FILE);
+        let mut manifest_text = fs::read_to_string(&manifest_path).unwrap();
+        manifest_text.push_str(
+            "\n[worker]\nkind = \"local\"\nrattle_root = \"/nonexistent/rattle-root\"\nchecked = \"take\"\n",
+        );
+        fs::write(&manifest_path, manifest_text).unwrap();
+
+        let cli = Cli::try_parse_from([
+            "rattle-anything",
+            "-C",
+            temp.path().to_str().unwrap(),
+            "prove",
+        ])
+        .unwrap();
+        assert_eq!(dispatch(&cli).unwrap(), EXIT_WORKER);
+
+        // Checked::Take is printed in both text and JSON reports when a real build runs.
+        let mock_take = MockToolchain {
+            seen_modes: Arc::new(Mutex::new(Vec::new())),
+            response: BuildReportTemplate {
+                success: true,
+                log: String::new(),
+                real_proved: true,
+                build_id: "real-take-1".into(),
+                checked: Some(Checked::Take),
+            },
+        };
+        let (report, exit_code) = prove_with_toolchain(
+            temp.path(),
+            WorkerKind::Local,
+            "worker: local (from rattle-anything.toml)",
+            &mock_take,
+            &ProveArgs { only: None },
+        )
+        .unwrap();
+        assert_eq!(exit_code, EXIT_PASS);
+        assert_eq!(report.checked, Some(Checked::Take));
+
+        let mut text = Vec::new();
+        report.write(&mut text, false).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("checked: take"), "{text}");
+        assert!(text.contains(NOT_PROVED), "{text}");
+
+        let mut json_buf = Vec::new();
+        report.write(&mut json_buf, true).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(json["verification"], "proved");
+        assert_eq!(json["checked"], "take");
+        assert_eq!(json["proved_clauses"], 1);
+    }
 }
