@@ -58,6 +58,8 @@ fn cloud_init_embeds_the_bootstrap_script_byte_for_byte() {
     );
     assert!(yaml.contains("- [/usr/local/bin/bootstrap-rattle.sh, system]"));
     assert!(yaml.contains("      - <SSH_PUBLIC_KEY>\n"));
+    // Hetzner takes at most 32 KiB of user data; this leaves room for a long RSA key.
+    assert!(yaml.len() + 1024 <= 32 * 1024, "{} bytes", yaml.len());
 }
 
 #[test]
