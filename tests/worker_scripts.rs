@@ -288,3 +288,53 @@ fn the_documented_user_data_command_refuses_a_bad_key_file() {
         assert!(output.stdout.is_empty(), "{contents:?}");
     }
 }
+
+#[test]
+fn the_callers_environment_wins_over_the_env_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let env_file = temp.path().join("rattle-worker.env");
+    fs::write(
+        &env_file,
+        format!("# a comment\nRATTLE_REV={PINNED_REV}\nSWAP_GB=3\nRESTORE_WAIT_S=$(id)\n"),
+    )
+    .unwrap();
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(". \"$BOOTSTRAP\"\nprintf '%s|%s|%s\\n' \"$SWAP_GB\" \"$RATTLE_REV\" \"$RESTORE_WAIT_S\"")
+        .env("BOOTSTRAP", repo().join("scripts/worker/bootstrap-rattle.sh"))
+        .env("RATTLE_ENV_FILE", &env_file)
+        .env("HOME", temp.path())
+        .env("RATTLE_USER", "nobody-here")
+        .env("SWAP_GB", "5")
+        .env_remove("RATTLE_REV")
+        .env_remove("RESTORE_WAIT_S")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    // The file is read, not run, so `$(id)` stays text.
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("5|{PINNED_REV}|$(id)\n")
+    );
+}
+
+#[test]
+fn a_failed_system_part_points_at_cloud_inits_log() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = repo().join("scripts/worker/bootstrap-rattle.sh");
+    let output = sourced(
+        &script,
+        "system_main",
+        &[
+            ("HOME", temp.path()),
+            ("RATTLE_USER", Path::new("nobody-here")),
+        ],
+    );
+    assert!(!output.status.success());
+    let failed = fs::read_to_string(temp.path().join("bootstrap.FAILED")).unwrap();
+    assert!(failed.contains("part=system\n"), "{failed}");
+    assert!(
+        failed.contains("log=/var/log/cloud-init-output.log\n"),
+        "{failed}"
+    );
+}

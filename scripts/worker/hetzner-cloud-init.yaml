@@ -58,7 +58,8 @@ write_files:
       #   bootstrap-rattle.sh system   as root: preflight, swapfile, Bazelisk, rustup, clone, start the service
       #   bootstrap-rattle.sh          as the worker user (the service): checkout check, compiler, first build
       #
-      # Settings come from the environment, else from /etc/rattle-worker.env:
+      # Settings come from the environment; a setting the environment lacks comes from
+      # /etc/rattle-worker.env, which holds plain KEY=value lines (RATTLE_ENV_FILE names another file):
       #   RATTLE_REV              full commit of Rattle to check out
       #   RATTLE_REPO             Rattle's Git URL
       #   RATTLE_USER             the worker's login, which owns the checkout (default rattle)
@@ -72,13 +73,20 @@ write_files:
       # the timings. bootstrap.compiler keeps the sha256 of a compiler this script built or restored.
       set -euo pipefail
 
-      ENV_FILE=/etc/rattle-worker.env
-      if [ -r "$ENV_FILE" ]; then
-          set -a
-          # shellcheck disable=SC1090
-          . "$ENV_FILE"
-          set +a
-      fi
+      ENV_FILE=${RATTLE_ENV_FILE:-/etc/rattle-worker.env}
+
+      # Exports each KEY=value line of the file whose KEY the environment does not set. The file is
+      # read, not run, and its values are taken as written, as systemd's EnvironmentFile takes them.
+      load_env_file() {
+          local line key
+          [ -r "$ENV_FILE" ] || return 0
+          while IFS= read -r line || [ -n "$line" ]; do
+              [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+              key=${BASH_REMATCH[1]}
+              [ -n "${!key+set}" ] || export "$key=${BASH_REMATCH[2]}"
+          done < "$ENV_FILE"
+      }
+      load_env_file
 
       RATTLE_REV=${RATTLE_REV:-3237c1496bb7566637d2bacf51c67d8c984d4e56}
       RATTLE_REPO=${RATTLE_REPO:-https://github.com/anthropics/rattle.git}
@@ -113,6 +121,8 @@ write_files:
       failed_file=$home/bootstrap.FAILED
       compiler_file=$home/bootstrap.compiler
       phase=start
+      part=user
+      log_hint=$home/bootstrap.log
       started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
       timings=
 
@@ -131,13 +141,14 @@ write_files:
           if [ "$status" -ne 0 ] && [ -d "$home" ]; then
               {
                   echo "status=failed"
+                  echo "part=$part"
                   echo "phase=$phase"
                   echo "exit=$status"
                   echo "rev=$RATTLE_REV"
                   echo "started=$started"
                   echo "failed=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
                   printf '%s' "$timings"
-                  echo "log=$home/bootstrap.log"
+                  echo "log=$log_hint"
               } > "$failed_file.tmp" && mv "$failed_file.tmp" "$failed_file"
               if [ "$(id -u)" -eq 0 ]; then
                   chown "$RATTLE_USER:" "$failed_file" 2> /dev/null || true
@@ -310,6 +321,9 @@ write_files:
       }
 
       system_main() {
+          part=system
+          # cloud-init keeps the first boot's output; a rerun by hand prints to its terminal.
+          log_hint=/var/log/cloud-init-output.log
           [ "$(id -u)" -eq 0 ] || die "'system' runs as root."
           getent passwd "$RATTLE_USER" > /dev/null || die "There is no user $RATTLE_USER."
           rm -f "$failed_file"
