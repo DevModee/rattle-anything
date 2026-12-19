@@ -10,9 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    BAZEL_UNAVAILABLE, BuildMode, BuildReport, DEV_STATE, DISK_CACHE, PortOutcome, Runtime, Staged,
-    TempDir, Toolchain, WorkerUnavailable, capture, case_timeout, nonce, project_slug, replay,
-    snapshot, worker_failure,
+    BAZEL_UNAVAILABLE, BuildMode, BuildReport, DEV_STATE, DISK_CACHE, HARNESS_MISSING, PortOutcome,
+    Runtime, Staged, TempDir, Toolchain, WORKER_NOTE, WorkerUnavailable, capture, case_timeout,
+    nonce, project_slug, replay, snapshot, worker_failure, worker_script_failure,
 };
 use crate::manifest::{WorkerConfig, WorkerKind, sha256};
 use crate::model::ScalarType;
@@ -207,10 +207,10 @@ impl SshPlan {
             .map(|arg| shell_quote(arg))
             .collect::<Vec<_>>()
             .join(" ");
-        // A build that exits 0 without leaving the harness binary behind fails.
+        // A build that exits 0 without leaving the harness binary behind is the worker's failure.
         let binary = mode.binary(Path::new("build")).map_or_else(String::new, |binary| {
             format!(
-                "\ntest -x \"$dir/{}\" || {{ echo 'the build exited 0 but left no harness binary behind' >&2; exit 1; }}",
+                "\ntest -x \"$dir/{}\" || {{ echo '{WORKER_NOTE} the build exited 0 but left no harness binary behind' >&2; exit {HARNESS_MISSING}; }}",
                 binary.display()
             )
         });
@@ -344,7 +344,9 @@ impl Staged for SshStage {
             Some(self.plan.checked),
             facts,
         );
-        if let Some(failure) = worker_failure(&mode, output.status, &report.log) {
+        if let Some(failure) = worker_script_failure(output.status, &report.log)
+            .or_else(|| worker_failure(&mode, output.status, &report.log))
+        {
             return Err(failure.into());
         }
         if report.success {
@@ -428,6 +430,40 @@ mod tests {
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         path
+    }
+
+    // A mock ssh whose worker has `bazel` running `body`, a POSIX shell script.
+    fn mock_ssh_with_bazel(dir: &Path, body: &str) -> PathBuf {
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("bazel"), format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(bin.join("bazel"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("mock ssh");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nPATH='{}':\"$PATH\"\nexport PATH\nwhile test \"$#\" -gt 1; do shift; done\nexec sh -c \"$1\"\n",
+                bin.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_build_that_leaves_no_harness_is_the_workers_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = workspace(temp.path());
+        let mut ssh = Ssh::new(&worker(temp.path())).unwrap();
+        ssh.connection.binary = mock_ssh_with_bazel(temp.path(), "exit 0").into();
+        let mut staged = ssh.stage(&workspace).unwrap();
+        let error = staged.build(BuildMode::Unproved).unwrap_err();
+        assert!(error.is::<WorkerUnavailable>(), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("left no harness binary behind"),
+            "{error:#}"
+        );
     }
 
     fn planned_script(argv: &[OsString]) -> String {

@@ -80,7 +80,7 @@ rattle-anything doctor
 
 `doctor` names the worker, how it was selected and the file that defined it, then checks local tools and the worker: reachability, an x86-64-v3 CPU, RAM, cores (a warning only), the tools above, 10 GB free under `workdir`, `bazel --version` run in `rattle_root` printing `bazel 9.3.1`, the Rattle revision against `rattle_rev`, a clean checkout whose top level, or its `rattle` folder, is `rattle_root`, and the bootstrapped compiler `build/rattle`, whose sha256 it prints. With `checked = "take"` it also needs `build/checked/*.tar` and prints how many there are and one sha256 over them. A failed check exits 3; a missing or abbreviated `rattle_rev` exits 2.
 
-A build is the port's failure only when Bazel exits 1, a failed target. Any other Bazel exit code (a bad command line, an interruption, running out of memory, an environment or internal error), a build stopped by a signal, and a missing input file such as an absent `build/rattle` exit 3 instead, and `prove` leaves `contracts.toml` as it was.
+A build is the port's failure only when Bazel exits 1, a failed target. Any other Bazel exit code (a bad command line, an interruption, running out of memory, an environment or internal error), a build stopped by a signal, a missing input file such as an absent `build/rattle`, and a build that exits 0 but leaves no harness binary exit 3 instead, and `prove` leaves `contracts.toml` as it was.
 
 ## Temporary Hetzner worker
 

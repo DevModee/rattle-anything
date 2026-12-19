@@ -194,19 +194,39 @@ impl BuildReport {
             prechecked,
         }
     }
+}
 
-    // A build that exits 0 without leaving the harness binary behind proves nothing.
-    fn require_binary(&mut self, present: bool) {
-        if self.success && !present {
-            self.success = false;
-            self.real_proved = false;
-            if !self.log.is_empty() && !self.log.ends_with('\n') {
-                self.log.push('\n');
-            }
-            self.log
-                .push_str("the build exited 0 but left no harness binary behind\n");
-        }
+/// Exit code of the SSH build script when Bazel exited 0 but left no harness binary behind.
+const HARNESS_MISSING: i32 = 123;
+/// Starts the line in which a worker script explains an exit code of its own.
+const WORKER_NOTE: &str = "rattle-anything worker:";
+
+// A build that exits 0 has built what it was asked to, so a harness binary missing afterwards
+// was lost by the worker or its configuration; it says nothing about the port, and must not
+// demote proved clauses as a failed build would.
+fn require_harness(success: bool, binary: Option<&Path>) -> Result<(), WorkerUnavailable> {
+    match binary {
+        Some(binary) if success && !is_executable(binary) => Err(WorkerUnavailable(format!(
+            "the build exited 0 but left no harness binary at {}; nothing about the port was decided",
+            binary.display()
+        ))),
+        _ => Ok(()),
     }
+}
+
+// A worker script's own failure, told by its exit code and the line it printed to explain it.
+fn worker_script_failure(status: ExitStatus, log: &str) -> Option<WorkerUnavailable> {
+    let code = status.code()?;
+    if code != HARNESS_MISSING {
+        return None;
+    }
+    let note = log
+        .lines()
+        .find_map(|line| line.strip_prefix(WORKER_NOTE))?;
+    Some(WorkerUnavailable(format!(
+        "{}; nothing about the port was decided",
+        note.trim()
+    )))
 }
 
 /// Bazel's exit code when a target failed to build, a proof that does not check included.
@@ -424,14 +444,12 @@ impl Staged for LocalStage {
             command.env("RATTLE_DEV_STATE", &self.dev_state);
         }
         let output = capture(&mut command, self.build_timeout, None)?;
-        let mut report = BuildReport::new(&output, &mode, &self.stage.id, Some(checked), facts);
+        let report = BuildReport::new(&output, &mode, &self.stage.id, Some(checked), facts);
         if let Some(failure) = worker_failure(&mode, output.status, &report.log) {
             return Err(failure.into());
         }
         let binary = mode.binary(&self.output);
-        if let Some(binary) = &binary {
-            report.require_binary(is_executable(binary));
-        }
+        require_harness(report.success, binary.as_deref())?;
         if report.success {
             self.binary = binary;
         }
@@ -1299,6 +1317,33 @@ done"#;
 
     #[cfg(unix)]
     #[test]
+    fn a_missing_harness_after_a_build_is_the_workers_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::ExitStatusExt;
+        let temp = tempfile::tempdir().unwrap();
+        let harness = temp.path().join("harness");
+        assert!(require_harness(false, Some(&harness)).is_ok());
+        assert!(require_harness(true, None).is_ok());
+        let error = require_harness(true, Some(&harness)).unwrap_err();
+        assert!(error.0.contains("no harness binary"), "{error}");
+        fs::write(&harness, "program").unwrap();
+        fs::set_permissions(&harness, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(require_harness(true, Some(&harness)).is_ok());
+
+        let exit = |code: i32| ExitStatus::from_raw(code << 8);
+        let note = "INFO: Build completed\nrattle-anything worker: the build left nothing\n";
+        let failure = worker_script_failure(exit(HARNESS_MISSING), note).unwrap();
+        assert!(
+            failure.0.starts_with("the build left nothing;"),
+            "{failure}"
+        );
+        // Without the note, or with another code, the exit is Bazel's or the port's own.
+        assert!(worker_script_failure(exit(HARNESS_MISSING), "INFO: done\n").is_none());
+        assert!(worker_script_failure(exit(1), note).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_proved_build_needs_a_revision_and_its_binary() {
         use std::os::unix::process::ExitStatusExt;
         let output = Output {
@@ -1316,13 +1361,9 @@ done"#;
             )
         };
         assert!(!report(None).real_proved);
-        let mut built = report(Some(facts()));
+        let built = report(Some(facts()));
         assert!(built.real_proved);
         assert_eq!(built.compiler.as_deref(), Some("1".repeat(64).as_str()));
-        built.require_binary(true);
         assert!(built.real_proved && built.success);
-        built.require_binary(false);
-        assert!(!built.real_proved && !built.success);
-        assert!(built.log.contains("no harness binary"));
     }
 }
