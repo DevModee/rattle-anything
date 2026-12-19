@@ -21,16 +21,18 @@ errors = []
 markers = re.compile(r'Apache|SPDX|Anthropic|Copyright', re.I)
 licence_key = re.compile(r'^\s*license\s*:', re.I)
 adapted = re.compile(r'// Adapted from rust-anything\s+(src/\S+)\s+\(MIT, Copyright \(c\) 2026 Erkam Yaman\)\. See THIRD_PARTY_NOTICES\.md\.')
+junk = {'.DS_Store'}
 allowed = {
     ('src/scaffold.rs', '            for marker in ["Anthropic", "SPDX", "Copyright", "Apache"] {'),
     ('skills/rattle-anything/SKILL.md', 'Unofficial; not affiliated with or endorsed by Anthropic. This skill drives the `rattle-anything` CLI. For writing Rattle itself, use Rattle\'s own skills: https://github.com/anthropics/rattle/tree/main/skills. Nothing is copied from them here.'),
 }
 for folder in ('src', 'templates', 'examples', 'skills'):
     for path in Path(folder).rglob('*'):
-        if not path.is_file():
+        if not path.is_file() or path.name in junk or '__pycache__' in path.parts:
             continue
         name = path.as_posix()
-        for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+        text = path.read_bytes().decode('utf-8', errors='replace')
+        for number, line in enumerate(text.splitlines(), 1):
             if folder == 'skills' and licence_key.match(line):
                 errors.append(f'{path}:{number}: licence frontmatter in skills')
             if (name, line) in allowed:
