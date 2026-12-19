@@ -537,3 +537,137 @@ fn cloud_init_installs_gnu_awk() {
         &yaml[yaml.find("\npackages:\n").unwrap()..yaml.find("\nwrite_files:\n").unwrap()];
     assert!(packages.contains("\n  - gawk\n"), "{packages}");
 }
+
+const MARKER_SHA: &str = "8b1454a710e373ccea17ec8d4d5d2209caf58aea402c8597b7d8f625d8a17ae0";
+
+fn write_executable(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A stand-in worker and toolchain on PATH for the scripts that run on your machine. They
+/// exercise the scripts' own logic and prove nothing.
+fn stubs(dir: &Path, marker: &str) -> PathBuf {
+    let bin = dir.join("stubs");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(dir.join("marker"), marker).unwrap();
+    fs::write(dir.join("compiler"), "compiler").unwrap();
+    write_executable(
+        &bin.join("ssh"),
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = -V ]; then echo "OpenSSH_stub" >&2; exit 0; fi
+while [ $# -gt 0 ]; do
+    if [ "$1" = -- ]; then shift 2; break; fi
+    shift
+done
+last="$*"
+printf '%s\n' "$last" >> '{dir}/ssh.log'
+case $last in
+    'cat bootstrap.DONE') cat '{dir}/marker' ;;
+    *uname*) echo "Linux 6.8.0 x86_64"; echo "cd target: $(printf '%s' "$last" | grep -o 'cd [^ ]*')" ;;
+esac
+"#,
+            dir = dir.display()
+        ),
+    );
+    write_executable(
+        &bin.join("scp"),
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\ncp '{}/compiler' \"$last\"\n",
+            dir.display()
+        ),
+    );
+    write_executable(
+        &bin.join("cargo"),
+        &format!(
+            r#"#!/bin/sh
+case "$*" in
+    *--message-format=json*)
+        echo '{{"reason":"compiler-artifact","executable":null}}'
+        echo '{{"reason":"compiler-artifact","executable":"{dir}/rattle-anything-stub"}}' ;;
+esac
+"#,
+            dir = dir.display()
+        ),
+    );
+    write_executable(
+        &dir.join("rattle-anything-stub"),
+        &format!(
+            r#"#!/bin/sh
+printf '%s ssh=%s\n' "$*" "${{RATTLE_ANYTHING_SSH-unset}}" >> '{dir}/rattle-anything.log'
+echo "ran $*"
+for arg; do [ "$arg" = "${{STUB_FAIL_AT:-none}}" ] && exit 1; done
+exit 0
+"#,
+            dir = dir.display()
+        ),
+    );
+    bin
+}
+
+fn good_marker() -> String {
+    format!(
+        "status=done\nrev={PINNED_REV}\ncompiler=bootstrapped\ncompiler_sha256={MARKER_SHA}\nrattle_root=/srv/worker/rattle/rattle\nworkdir=/srv/worker/work\n"
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn save_compiler_checks_the_copy_and_can_be_run_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let digest = rattle_anything::manifest::sha256(b"compiler");
+    let marker = good_marker().replace(MARKER_SHA, &digest);
+    let bin = stubs(&dir, &marker);
+    let save = |marker: &str| {
+        fs::write(dir.join("marker"), marker).unwrap();
+        Command::new(repo().join("scripts/worker/save-compiler.sh"))
+            .arg("rattle-worker")
+            .arg(dir.join("saved"))
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap()
+    };
+    let saved = dir.join(format!("saved/rattle-{PINNED_REV}"));
+    let sidecar = dir.join(format!("saved/rattle-{PINNED_REV}.sha256"));
+    let output = save(&marker);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(&saved).unwrap(), b"compiler");
+    let expected = format!("{digest}  rattle-{PINNED_REV}\n");
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), expected);
+    let ssh = fs::read_to_string(dir.join("ssh.log")).unwrap();
+    assert_eq!(ssh, "cat bootstrap.DONE\n");
+
+    // An interrupted run left the copy without its .sha256; running again writes it.
+    fs::remove_file(&sidecar).unwrap();
+    let output = save(&marker);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), expected);
+
+    // A copy that does not match is refused and leaves nothing behind.
+    fs::remove_dir_all(dir.join("saved")).unwrap();
+    let other = good_marker().replace(MARKER_SHA, &"0".repeat(64));
+    let output = save(&other);
+    assert!(!output.status.success());
+    let left: Vec<_> = fs::read_dir(dir.join("saved")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // A marker without a revision is refused before anything is copied.
+    for bad in [
+        marker.replace(PINNED_REV, ""),
+        marker.replace(PINNED_REV, "3237c14"),
+        marker.replace(
+            "rattle_root=/srv/worker/rattle/rattle",
+            "rattle_root=relative",
+        ),
+    ] {
+        let output = save(&bad);
+        assert!(!output.status.success(), "{bad}");
+        assert!(!saved.exists());
+    }
+}
