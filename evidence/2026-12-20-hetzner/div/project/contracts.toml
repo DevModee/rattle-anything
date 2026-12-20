@@ -1,0 +1,28 @@
+clauses_sha256 = "b0fea4019adc2a5573837f36e1326bd65b57768b4dfe4fa05dae8985eb814991"
+specs_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+[[clauses]]
+id = "req_y_ne_0"
+kind = "requires"
+text = "y ≢ 0"
+support = 256
+status = "proved"
+
+[clauses.proof]
+digest = "1bd7ce4cf7d41593875f4db9942fad3b47f587af4f1faa485e546b169ff37918"
+build = "project-32b3d1cf3dcc1f66835f16a986fdd63097fc832752b8a30a62f88f990e28410d-18f2fd5ee88e72e0-13022-1"
+workspace = "cad0698761636bd9b2236e644542924ca7883a05da6c336823acb71d9499add6"
+compiler = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
+
+[[clauses]]
+id = "result_le_x"
+kind = "ensures"
+text = "result ≤ x"
+support = 250
+status = "proved"
+
+[clauses.proof]
+digest = "228da96768f75d395d4b0dfc1fe44b9f7788fa3d0058f13c718ccf4fca716a6a"
+build = "project-32b3d1cf3dcc1f66835f16a986fdd63097fc832752b8a30a62f88f990e28410d-18f2fd5ee88e72e0-13022-1"
+workspace = "cad0698761636bd9b2236e644542924ca7883a05da6c336823acb71d9499add6"
+compiler = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"

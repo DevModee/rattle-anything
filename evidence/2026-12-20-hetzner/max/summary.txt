@@ -1,0 +1,17 @@
+rattle-anything source	exit 0	0 s
+rattle-anything tree state	exit 0	1 s
+build	exit 0	0 s
+version	exit 0	0 s
+binary	exit 0	0 s
+local ssh	exit 0	0 s
+worker marker	exit 0	1 s
+worker facts	exit 0	2 s
+project manifest	exit 0	0 s
+doctor	exit 0	1 s
+record	exit 0	0 s
+scaffold	exit 0	1 s
+compare	exit 0	15 s
+infer	exit 0	0 s
+accept	exit 0	0 s
+prove	exit 0	17 s
+gate	exit 0	25 s

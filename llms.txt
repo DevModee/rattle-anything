@@ -20,6 +20,7 @@ Quick start: `cargo install --git https://github.com/fatihuzuntas/rattle-anythin
 ## Examples
 
 - [Examples](https://raw.githubusercontent.com/fatihuzuntas/rattle-anything/main/examples/README.md): honest ports (max, max64, div) and the cheats the gate must reject
+- [Real Rattle runs](https://raw.githubusercontent.com/fatihuzuntas/rattle-anything/main/evidence/2026-12-20-hetzner/README.md): max, max64 and div proved on a real Rattle build, with full transcripts
 
 ## Optional
 

@@ -1,0 +1,8 @@
+{
+  "cases_sha256": "f86aaa95b2c58e330449b59bdf31de1750fa18a0831d8c2ddf05dc7d54345c21",
+  "original_sha256": "df9aa6096450857fb1dd388191c6ed51cfc9c72ea6956d057da8c65363d34cbe",
+  "signature_sha256": "f3209e4cc002b0fe0adb80322439eaf990c70ff42443530bbdaa81b6b4223ed5",
+  "driver_sha256": "9cfe70e5ef8ccd82923221aa151eb444f27a70e72bf59e4b5efeba74129f3ea8",
+  "seed": 0,
+  "seed_sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+}

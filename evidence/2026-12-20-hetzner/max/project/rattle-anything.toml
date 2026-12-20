@@ -1,0 +1,13 @@
+lang = "python"
+file = "original/max.py"
+fn = "max"
+sig = "(x: u8, y: u8) -> u8"
+
+[workers.hetzner]
+kind = "ssh"
+host = "rattle-worker"
+rattle_root = "/home/rattle/rattle/rattle"
+workdir = "/home/rattle/work"
+rattle_rev = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+rattle_sha256 = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
+build_timeout_s = 7200

@@ -1,0 +1,10 @@
+//! Port of the Python `max64` over two unsigned 64-bit integers.
+
+pub fn max64(x: u64, y: u64) -> u64
+    ensures { result ≡ max x y }
+    ensures { x ≤ result }
+    ensures { y ≤ result }
+    ensures { result ≡ x ⊎ result ≡ y }
+{
+    if y > x { y } else { x }
+}

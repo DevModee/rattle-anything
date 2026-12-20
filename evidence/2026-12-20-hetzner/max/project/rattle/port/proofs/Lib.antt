@@ -1,0 +1,2 @@
+-- Lets Rattle's `auto` tactic try every goal that has no proof of its own.
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

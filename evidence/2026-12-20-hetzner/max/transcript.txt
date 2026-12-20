@@ -1,0 +1,211 @@
+rattle-anything real-worker demo, 2026-12-20T14:40:24Z
+worker: rattle-worker (profile hetzner)
+
+== rattle-anything source
+$ git log -1 --format=commit %H%n%s
+started 2026-12-20T14:40:24Z
+commit 1e88aca356aabacc77b8b77c9a3f4009bace6fc8
+Let demo-real.sh run any example with --example NAME
+exit 0 after 0 s
+
+== rattle-anything tree state
+$ git status --porcelain --untracked-files=no
+started 2026-12-20T14:40:24Z
+exit 0 after 1 s
+
+== build
+$ cargo build --locked -q
+started 2026-12-20T14:40:25Z
+exit 0 after 0 s
+
+== version
+$ rattle-anything --version
+started 2026-12-20T14:40:25Z
+rattle-anything 0.1.0
+exit 0 after 0 s
+
+== binary
+$ sha256_of_rattle_anything
+started 2026-12-20T14:40:25Z
+bf86d43794b206e42ac7e675a1717b6d150c2653b0efd80305d8dc5584bb8d66  -
+exit 0 after 0 s
+
+== local ssh
+$ local_ssh
+started 2026-12-20T14:40:25Z
+/usr/bin/ssh
+OpenSSH_10.5p1, LibreSSL 3.3.6
+exit 0 after 0 s
+
+== worker marker
+$ remote cat bootstrap.DONE
+started 2026-12-20T14:40:26Z
+status=done
+rev=3237c1496bb7566637d2bacf51c67d8c984d4e56
+compiler=bootstrapped
+compiler_sha256=f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+rattle_root=/home/rattle/rattle/rattle
+workdir=/home/rattle/work
+started=2026-12-20T11:41:43Z
+finished=2026-12-20T14:17:32Z
+seconds_settings=0
+seconds_preflight=0
+seconds_checkout=0
+seconds_bootstrap=9146
+seconds_checkout_after=0
+seconds_first_build=201
+seconds_checkout_final=1
+cores=16
+mem_total_kib=64291328
+exit 0 after 1 s
+
+== worker facts
+$ remote uname -srm; . /etc/os-release && echo "$PRETTY_NAME"
+echo "cores $(nproc)"; grep -E "^(MemTotal|SwapTotal):" /proc/meminfo
+grep -m 1 "^model name" /proc/cpuinfo
+df -h "$HOME" | tail -n 1
+cd /home/rattle/rattle/rattle && bazel --version && git rev-parse HEAD &&
+echo "untracked or changed files: $(git -C "$(git rev-parse --show-toplevel)" status --porcelain --untracked-files=all | wc -l)" &&
+sha256sum build/rattle
+started 2026-12-20T14:40:28Z
+Linux 6.8.0-155-generic x86_64
+Ubuntu 24.04.5 LTS
+cores 16
+MemTotal:       64291328 kB
+SwapTotal:             0 kB
+model name	: AMD EPYC-Milan Processor
+/dev/sda1       338G   27G  298G   9% /
+bazel 9.3.1
+3237c1496bb7566637d2bacf51c67d8c984d4e56
+untracked or changed files: 0
+f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  build/rattle
+exit 0 after 2 s
+
+== project manifest
+$ cat project/rattle-anything.toml
+started 2026-12-20T14:40:30Z
+lang = "python"
+file = "original/max.py"
+fn = "max"
+sig = "(x: u8, y: u8) -> u8"
+
+[workers.hetzner]
+kind = "ssh"
+host = "rattle-worker"
+rattle_root = "/home/rattle/rattle/rattle"
+workdir = "/home/rattle/work"
+rattle_rev = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+rattle_sha256 = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
+build_timeout_s = 7200
+exit 0 after 0 s
+
+== doctor
+$ rattle-anything -C project --worker hetzner doctor
+started 2026-12-20T14:40:30Z
+worker: hetzner (from --worker; defined in project/rattle-anything.toml; kind ssh, host rattle-worker, rattle_root /home/rattle/rattle/rattle)
+tar: ok (bsdtar 3.5.3 - libarchive 3.7.4 zlib/1.2.12 liblzma/5.4.3 bz2lib/1.0.8 )
+SSH reachability: ok (reachable)
+CPU: ok (x86-64 Linux with every x86-64-v3 feature)
+RAM: ok (61.3 GiB total, 16 GiB required (at least 15 GiB visible))
+cores: ok (16)
+tools: ok (git gcc flock nproc sha256sum tar realpath timeout)
+disk: ok (319.0 GB free under /home/rattle/work, 10 GB required)
+bazel: ok (bazel 9.3.1)
+Rattle revision: ok (3237c1496bb7566637d2bacf51c67d8c984d4e56)
+Rattle checkout: ok (clean Git checkout holding rattle_root)
+Rattle compiler: ok (build/rattle sha256 f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0)
+user.bazelrc: ok (no compiler or module override)
+exit 0 after 1 s
+
+== record
+$ rattle-anything -C project --worker hetzner record
+started 2026-12-20T14:40:31Z
+Recorded 256 cases (256 ok, 0 error, seed 0) to project/cases.jsonl
+note: recorded cases only suggest contracts; not proved: equivalence with the original
+exit 0 after 0 s
+
+== scaffold
+$ rattle-anything -C project --worker hetzner scaffold
+started 2026-12-20T14:40:31Z
+Generated project/rattle (9 files written)
+Kept rattle/port/src/lib.rt (yours)
+exit 0 after 1 s
+
+== compare
+$ rattle-anything -C project --worker hetzner compare
+started 2026-12-20T14:40:32Z
+256/256 cases match
+behavior: pass
+verification: unproved
+checked: off
+UNPROVED — no proof was attempted
+not proved: equivalence with the original
+exit 0 after 15 s
+
+== infer
+$ rattle-anything -C project --worker hetzner infer
+started 2026-12-20T14:40:47Z
+Recorded cases: 256 (256 ok, 0 error)
+Contracts: project/contracts.toml
+  max_x_y  [candidate]  ensures { result ≡ max x y }  (support: 256)
+  x_le_result  [candidate]  ensures { x ≤ result }  (support: 256)
+  y_le_result  [candidate]  ensures { y ≤ result }  (support: 256)
+  either_x_y  [candidate]  ensures { result ≡ x ⊎ result ≡ y }  (support: 256)
+Pinning (accepted): 0/256 (0.0%)
+Pinning (all clauses): 256/256 (100.0%)
+recorded cases only suggest contracts
+not proved: equivalence with the original
+exit 0 after 0 s
+
+== accept
+$ rattle-anything -C project --worker hetzner accept --all
+started 2026-12-20T14:40:47Z
+Accepted 4 clause(s) for max:
+    ensures { result ≡ max x y }
+    ensures { x ≤ result }
+    ensures { y ≤ result }
+    ensures { result ≡ x ⊎ result ≡ y }
+clauses_sha256: f8533c38d622fd37d41a60f59c05b23766bbf5f88338e01b01aee3f425edd32b
+specs_sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+not proved: equivalence with the original
+exit 0 after 0 s
+
+== prove
+$ rattle-anything -C project --worker hetzner prove
+started 2026-12-20T14:40:47Z
+worker: hetzner (from --worker; defined in project/rattle-anything.toml; kind ssh, host rattle-worker, rattle_root /home/rattle/rattle/rattle)
+verification: proved
+checked: off
+compiler: build/rattle sha256 f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+proved clauses: 4
+accepted clauses (4):
+  ensures { result ≡ max x y } [proved]
+  ensures { x ≤ result } [proved]
+  ensures { y ≤ result } [proved]
+  ensures { result ≡ x ⊎ result ≡ y } [proved]
+pinning (accepted): 256/256 (100.0%)
+not proved: equivalence with the original
+exit 0 after 17 s
+
+gate builds the proved harness again, then replays the recorded and held-out inputs on the worker;
+the replay sends many inputs per round trip and takes seconds to a few minutes.
+
+== gate
+$ rattle-anything -C project --worker hetzner gate
+started 2026-12-20T14:41:04Z
+recording pass  lock matches cases, original, signature, driver and seed
+held-out  pass  256/256 recorded and 65280/65280 held-out inputs match the original (every input in the domain)
+tables    pass  no recorded answers spelled out in 1 port source(s)
+sources   pass  9 generated file(s) equal scaffold output; 2 port file(s) are yours
+contracts pass  4 accepted clause(s) installed verbatim; hashes match; pinning (accepted) 256/256 (100.0%)
+                ensures { result ≡ max x y } [proved by an earlier build]
+                ensures { x ≤ result } [proved by an earlier build]
+                ensures { y ≤ result } [proved by an earlier build]
+                ensures { result ≡ x ⊎ result ≡ y } [proved by an earlier build]
+verdict   pass  proved build project-4c0afebd0c977a83da96940cabdb3ea1993cb389ec07cf1b3bf4fa8d650d1486-18f2fd42e2707d48-129e6-1 is the binary that was replayed; Rattle 3237c1496bb7566637d2bacf51c67d8c984d4e56, compiler sha256 f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0; worker hetzner (from --worker; defined in project/rattle-anything.toml; kind ssh, host rattle-worker, rattle_root /home/rattle/rattle/rattle)
+behavior: pass
+verification: proved
+checked: off
+not proved: equivalence with the original
+exit 0 after 25 s
+== every step exited 0

@@ -1,0 +1,54 @@
+clauses_sha256 = "f8533c38d622fd37d41a60f59c05b23766bbf5f88338e01b01aee3f425edd32b"
+specs_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+[[clauses]]
+id = "max_x_y"
+kind = "ensures"
+text = "result ≡ max x y"
+support = 256
+status = "proved"
+
+[clauses.proof]
+digest = "f43ba5726419fbdf3d7c23c97da5ea171f3dc16d896089641f414a39ff2b0f53"
+build = "project-94b23cc2a70bfec2ec4bcf5945d5ff8f28f2d694ad6d5ae9e443ac7e79503315-18f2fd3ee702b438-12973-1"
+workspace = "6ace372351c87eda0278d644d7a9a3de0029dd51ce3ef4b4842a8d0cd7d23b84"
+compiler = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
+
+[[clauses]]
+id = "x_le_result"
+kind = "ensures"
+text = "x ≤ result"
+support = 256
+status = "proved"
+
+[clauses.proof]
+digest = "4d18bc155b0e3f72b002c6efbeed7d4fdb8e495dde1d71b96482732b7988f60c"
+build = "project-94b23cc2a70bfec2ec4bcf5945d5ff8f28f2d694ad6d5ae9e443ac7e79503315-18f2fd3ee702b438-12973-1"
+workspace = "6ace372351c87eda0278d644d7a9a3de0029dd51ce3ef4b4842a8d0cd7d23b84"
+compiler = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
+
+[[clauses]]
+id = "y_le_result"
+kind = "ensures"
+text = "y ≤ result"
+support = 256
+status = "proved"
+
+[clauses.proof]
+digest = "6ebbe0e786a28bdbf1eae48ec51ffcdf4584b3a8e9884e0a4f1907c9d6dce3d4"
+build = "project-94b23cc2a70bfec2ec4bcf5945d5ff8f28f2d694ad6d5ae9e443ac7e79503315-18f2fd3ee702b438-12973-1"
+workspace = "6ace372351c87eda0278d644d7a9a3de0029dd51ce3ef4b4842a8d0cd7d23b84"
+compiler = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
+
+[[clauses]]
+id = "either_x_y"
+kind = "ensures"
+text = "result ≡ x ⊎ result ≡ y"
+support = 256
+status = "proved"
+
+[clauses.proof]
+digest = "969f822f249c31fc5968e75f4ef97e803b55c8653e1283a5d798c049966918df"
+build = "project-94b23cc2a70bfec2ec4bcf5945d5ff8f28f2d694ad6d5ae9e443ac7e79503315-18f2fd3ee702b438-12973-1"
+workspace = "6ace372351c87eda0278d644d7a9a3de0029dd51ce3ef4b4842a8d0cd7d23b84"
+compiler = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"

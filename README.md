@@ -107,7 +107,15 @@ What follows from that:
 
 ## Real proofs
 
-The headline demo is `max(u64, u64)`: 2^128 inputs, 256 recorded, 10,000 held out, `infer` proposing `result ≡ max x y`, Rattle proving it for every input on which the port returns. That run is **pending a bootstrapped worker**. It has not been run, and nothing here claims a proved result yet. The templates are written against Rattle's public rules but have not been validated against a real build.
+On 2026-12-20 all three examples were proved on a real Rattle build: Rattle `3237c14`, bootstrapped on a temporary Hetzner CCX43. The transcripts, with every command, output and exit code, are in [evidence/2026-12-20-hetzner](evidence/2026-12-20-hetzner/).
+
+| Example | Accepted clauses, all `[proved]` | Gate replay against the original |
+|---|---|---|
+| `max(u64, u64)` | `result ≡ max x y`, `x ≤ result`, `y ≤ result`, `result ≡ x ⊎ result ≡ y` | 256 recorded + 10,000 held-out inputs out of 2^128 |
+| `max(u8, u8)` | the same four | all 65,536 inputs |
+| `div(u8, u8)` | `requires { y ≢ 0 }`, `ensures { result ≤ x }` | all 65,536 inputs, `y = 0` included |
+
+In each case `infer` proposed the clauses from 256 recorded cases, `accept --all` froze them, `prove` built the port with Rattle's proofs on, and `gate` replayed that proved binary against the original. Every report still ends with `not proved: equivalence with the original`: the proof covers the clauses, and for `max64` the replay is a sample. The run also found a bug in the `div` example: Rattle leaves division by zero undefined, so the port now stops with `assert!(y != 0)` first. Reproduce it with `scripts/worker/demo-real.sh --example NAME` (see [docs/worker-setup.md](docs/worker-setup.md)).
 
 ## Sister project
 
