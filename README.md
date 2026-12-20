@@ -8,6 +8,7 @@
 
 <p align="center">
 <a href="https://github.com/fatihuzuntas/rattle-anything/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/fatihuzuntas/rattle-anything/ci.yml?branch=main&style=flat&colorA=111111&colorB=d9a441&label=CI" alt="CI status"></a>
+<a href="https://crates.io/crates/rattle-anything"><img src="https://img.shields.io/crates/v/rattle-anything?style=flat&colorA=111111&colorB=d9a441&label=crates.io" alt="crates.io version"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-111111?style=flat&colorA=111111&colorB=d9a441" alt="MIT license"></a>
 <a href="https://github.com/fatihuzuntas/rattle-anything/stargazers"><img src="https://img.shields.io/github/stars/fatihuzuntas/rattle-anything?style=flat&colorA=111111&colorB=d9a441&label=stars" alt="GitHub stars"></a>
 <a href="https://github.com/anthropics/rattle"><img src="https://img.shields.io/badge/for-Rattle-111111?style=flat&colorA=111111&colorB=d9a441" alt="Built for Rattle"></a>
@@ -56,6 +57,12 @@ Each cheat (a hard-coded table, the wrong function, a vacuous `requires`, a harn
 To run the manual pipeline (`doctor`, `compare`, `gate` and the rest) without Rattle, pass `--worker fake` or set `[worker] kind = "fake"` in `rattle-anything.toml`; without a worker these commands exit 2. After `init <dir>`, run each step with `-C <dir>`.
 
 ## Install
+
+From [crates.io](https://crates.io/crates/rattle-anything):
+
+```sh
+cargo install rattle-anything --locked
+```
 
 From source, in a clone:
 

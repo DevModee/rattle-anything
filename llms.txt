@@ -4,7 +4,7 @@
 
 Scope: pure deterministic functions over u8, u16, u32, u64 and bool, with one to three arguments. On machines without a Rattle worker, a fake toolchain compiles the port with rustc and replays it, but always reports "SIMULATED — nothing was proved". Only a real Rattle worker can report "verification: proved", and equivalence with the original is never proved, only tested.
 
-Quick start: `cargo install --git https://github.com/fatihuzuntas/rattle-anything`, then `rattle-anything selftest` (needs rustc and python3 on PATH). Commands: init, record, scaffold, compare, infer, accept, prove, gate, doctor, selftest. Exit codes: 0 pass, 1 check failed, 2 usage/config, 3 worker unavailable.
+Quick start: `cargo install rattle-anything --locked` (or `cargo install --git https://github.com/fatihuzuntas/rattle-anything`), then `rattle-anything selftest` (needs rustc and python3 on PATH). Commands: init, record, scaffold, compare, infer, accept, prove, gate, doctor, selftest. Exit codes: 0 pass, 1 check failed, 2 usage/config, 3 worker unavailable.
 
 ## Docs
 
