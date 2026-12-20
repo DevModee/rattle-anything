@@ -91,7 +91,7 @@ A build is the port's failure only when Bazel exits 1, a failed target. Any othe
 | `hetzner-cloud-init.yaml` | the server, at first boot | creates the user `rattle` with your public key, installs the packages, writes `/etc/rattle-worker.env` and `bootstrap-rattle.sh`, and runs it |
 | `bootstrap-rattle.sh` | the server | as root: checks the CPU and RAM, adds a swapfile, installs Bazelisk and rustup (pinned and checked against their sha256; rustup's self-update is off, and Bazelisk checks the Bazel 9.3.1 it downloads against its published sha256), clones Rattle at `RATTLE_REV` into `/home/rattle/rattle` and starts `rattle-bootstrap.service`; as `rattle`: checks the checkout, builds or restores `build/rattle`, runs Rattle's first build and writes `~/bootstrap.DONE` |
 | `save-compiler.sh` | your machine | copies `build/rattle` off the server and checks its sha256 |
-| `demo-real.sh` | your machine | writes the worker profile into a copy of `examples/max`, runs `doctor`, `record`, `scaffold`, `compare`, `infer`, `accept --all`, `prove` and `gate`, and keeps the transcript |
+| `demo-real.sh` | your machine | writes the worker profile into a copy of `examples/max` (or `--example div`, `--example max64`), runs `doctor`, `record`, `scaffold`, `compare`, `infer`, `accept --all`, `prove` and `gate`, and keeps the transcript |
 
 ### Sizes
 

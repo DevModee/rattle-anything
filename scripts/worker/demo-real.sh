@@ -1,11 +1,11 @@
 #!/bin/sh
-# Runs the max(u8, u8) example end to end against a real Rattle worker and keeps every command,
-# its output and exit code as evidence. Run it on your own machine, from anywhere in this
-# repository, once the worker shows ~/bootstrap.DONE:
+# Runs an example (max(u8, u8) unless --example names another) end to end against a real Rattle
+# worker and keeps every command, its output and exit code as evidence. Run it on your own
+# machine, from anywhere in this repository, once the worker shows ~/bootstrap.DONE:
 #
-#   scripts/worker/demo-real.sh [--out DIR] [--rev REV] [--sha256 SHA] LOGIN@HOST
+#   scripts/worker/demo-real.sh [--out DIR] [--example NAME] [--rev REV] [--sha256 SHA] LOGIN@HOST
 #
-# It writes a [workers.hetzner] profile into a copy of examples/max, so `--worker hetzner` picks
+# It writes a [workers.hetzner] profile into a copy of examples/NAME, so `--worker hetzner` picks
 # it over RATTLE_ANYTHING_WORKER and any user configuration, runs doctor, record, scaffold,
 # compare, infer, accept --all, prove and gate, and stops at the first command that fails. Outputs
 # are saved as printed; nothing is rewritten afterwards. The folder ends with SHA256SUMS.
@@ -15,15 +15,16 @@
 set -eu
 
 usage() {
-    printf '%s\n' "usage: $0 [--out DIR] [--rev REV] [--sha256 SHA] LOGIN@HOST" >&2
+    printf '%s\n' "usage: $0 [--out DIR] [--example NAME] [--rev REV] [--sha256 SHA] LOGIN@HOST" >&2
     exit 2
 }
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-out= rev= sha= host=
+out= rev= sha= host= example=max
 while [ $# -gt 0 ]; do
     case $1 in
         --out) [ $# -ge 2 ] || usage; out=$2; shift 2 ;;
+        --example) [ $# -ge 2 ] || usage; example=$2; shift 2 ;;
         --rev) [ $# -ge 2 ] || usage; rev=$2; shift 2 ;;
         --sha256) [ $# -ge 2 ] || usage; sha=$2; shift 2 ;;
         -*) usage ;;
@@ -31,6 +32,13 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ -n "$host" ] || usage
+case $example in
+    '' | *[!a-z0-9_]*) printf '%s\n' "example must match [a-z0-9_]+" >&2; exit 2 ;;
+esac
+[ -f "$root/examples/$example/rattle-anything.toml" ] || {
+    printf '%s\n' "examples/$example/rattle-anything.toml not found" >&2
+    exit 2
+}
 case $host in
     -* | *[!A-Za-z0-9._@-]*) printf '%s\n' "host must match [A-Za-z0-9._@-]+" >&2; exit 2 ;;
 esac
@@ -209,9 +217,9 @@ echo "untracked or changed files: $(git -C "$(git rev-parse --show-toplevel)" st
 sha256sum build/rattle'
 
 mkdir -p "$out/project/original" "$out/project/rattle/port/src"
-cp examples/max/rattle-anything.toml "$out/project/"
-cp examples/max/original/max.py "$out/project/original/"
-cp examples/max/rattle/port/src/lib.rt "$out/project/rattle/port/src/"
+cp "examples/$example/rattle-anything.toml" "$out/project/"
+cp -R "examples/$example/original/." "$out/project/original/"
+cp -R "examples/$example/rattle/port/src/." "$out/project/rattle/port/src/"
 cat >> "$out/project/rattle-anything.toml" << EOF
 
 [workers.$profile]
@@ -237,6 +245,6 @@ run infer
 run accept --all
 run prove
 note ""
-note "gate builds the proved harness again, then replays all 65,536 (u8, u8) inputs on the worker;"
+note "gate builds the proved harness again, then replays the recorded and held-out inputs on the worker;"
 note "the replay sends many inputs per round trip and takes seconds to a few minutes."
 run gate
