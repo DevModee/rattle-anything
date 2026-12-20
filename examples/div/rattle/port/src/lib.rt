@@ -1,6 +1,8 @@
 //! Port of the Python `div`: floor division of unsigned bytes.
-//! A zero divisor panics, which the original reports as ZeroDivisionError.
+//! Rattle leaves division by zero undefined, so the port stops on a zero divisor first; the
+//! abort matches the original's ZeroDivisionError.
 
 pub fn div(x: u8, y: u8) -> u8 {
+    assert!(y != 0);
     x / y
 }
