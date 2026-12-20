@@ -415,7 +415,7 @@ pub fn infer_candidates(sig: &Sig, cases: &[Case]) -> Vec<Clause> {
     }
 
     // 4. `max` and `min` over unsigned integer parameters.
-    if result_domain == Domain::Nat {
+    if let Some(type_max) = scalar_max(sig.result()) {
         let nat_indices: Vec<usize> = params
             .iter()
             .enumerate()
@@ -530,9 +530,61 @@ pub fn infer_candidates(sig: &Sig, cases: &[Case]) -> Vec<Clause> {
                 ));
             }
         }
+
+        // 6. Constant bounds. A sample may miss the true extrema, so these
+        // suggestions can fail to prove. Skip constant results covered by (2).
+        let (lo, hi) = ok_cases
+            .iter()
+            .filter_map(|(_, res)| as_uint(*res))
+            .fold((type_max, 0), |(lo, hi), r| (lo.min(r), hi.max(r)));
+        if lo < hi {
+            if hi < type_max {
+                out.push(Clause::candidate(
+                    format!("result_le_{hi}"),
+                    ClauseKind::Ensures,
+                    format!("result ≤ {hi}"),
+                    ok_support,
+                ));
+            }
+            if lo > 0 {
+                out.push(Clause::candidate(
+                    format!("result_ge_{lo}"),
+                    ClauseKind::Ensures,
+                    format!("{lo} ≤ result"),
+                    ok_support,
+                ));
+            }
+
+            // 7. Clamps. A non-projection must hit its cap (hi) or floor (lo).
+            // Since results vary, a matching clamp also returns the parameter.
+            for &i in &nat_indices {
+                let param = &params[i];
+                if param.ty != sig.result() || ok_cases.iter().all(|(args, res)| args[i] == *res) {
+                    continue;
+                }
+                let matches_clamp = |c, clamp: fn(u64, u64) -> u64| {
+                    ok_cases.iter().all(|(args, res)| {
+                        as_uint(args[i]).is_some_and(|p| *res == Value::UInt(clamp(p, c)))
+                    })
+                };
+                let (op, c) = if hi < type_max && matches_clamp(hi, u64::min) {
+                    ("min", hi)
+                } else if lo > 0 && matches_clamp(lo, u64::max) {
+                    ("max", lo)
+                } else {
+                    continue;
+                };
+                out.push(Clause::candidate(
+                    format!("{op}_{}_{c}", param.name),
+                    ClauseKind::Ensures,
+                    format!("result ≡ {op} {} {c}", param.name),
+                    ok_support,
+                ));
+            }
+        }
     }
 
-    // 6. Disjunctions: `result ≡ p ⊎ result ≡ q` (and 3-way if no 2-way held).
+    // 8. Disjunctions: `result ≡ p ⊎ result ≡ q` (and 3-way if no 2-way held).
     let matching_indices: Vec<usize> = params
         .iter()
         .enumerate()
@@ -1511,15 +1563,17 @@ mod tests {
         ];
 
         let clauses = infer_candidates(&sig, &cases);
-        let three_bounds: Vec<Clause> = clauses
+        verify_sound_against_cases(&sig, &cases, &clauses).unwrap();
+        let bounds: Vec<Clause> = clauses
             .iter()
             .filter(|c| c.text() != "result ≡ max x y")
             .cloned()
             .collect();
-        assert_eq!(three_bounds.len(), 3);
+        assert_eq!(bounds.len(), 4);
+        assert!(bounds.iter().any(|c| c.text() == "1000000000000 ≤ result"));
 
         // Full u64 domain intervals + finite sets settle immediately without enumerating.
-        let pin_all = compute_pinning(&sig, &cases, &three_bounds);
+        let pin_all = compute_pinning(&sig, &cases, &bounds);
         assert_eq!(pin_all.pinned, cases.len());
         assert_eq!(pin_all.percent(), 100.0);
 
@@ -1664,6 +1718,7 @@ mod tests {
                 "result ≡ min x y",
                 "result ≤ x",
                 "result ≤ y",
+                "result ≤ 3",
                 "result ≡ x ⊎ result ≡ y",
             ]
         );
@@ -1741,6 +1796,8 @@ mod tests {
                 "x ≤ result",
                 "y ≤ result",
                 "z ≤ result",
+                "result ≤ 9",
+                "3 ≤ result",
                 "result ≡ x ⊎ result ≡ y ⊎ result ≡ z",
             ]
         );
@@ -1752,16 +1809,87 @@ mod tests {
     }
 
     #[test]
+    fn sampled_remainder_yields_a_constant_upper_bound() {
+        let sig: Sig = "(x: u16) -> u16".parse().unwrap();
+        let cases: Vec<_> = crate::domain::sample(&sig, 256, crate::domain::DEFAULT_SEED)
+            .into_iter()
+            .map(|args| {
+                let x = as_uint(args[0]).unwrap();
+                ok_case("rem", args, Value::UInt(x % 10))
+            })
+            .collect();
+        let clauses = infer_candidates(&sig, &cases);
+        assert_eq!(
+            clauses
+                .iter()
+                .map(|c| (c.id.as_str(), c.text()))
+                .collect::<Vec<_>>(),
+            vec![("result_le_x", "result ≤ x"), ("result_le_9", "result ≤ 9")]
+        );
+        verify_sound_against_cases(&sig, &cases, &clauses).unwrap();
+        let pin = compute_pinning(&sig, &cases, &clauses);
+        assert_eq!((pin.pinned, pin.total), (1, 256));
+    }
+
+    #[test]
+    fn clamps_pin_every_u8_input() {
+        let sig: Sig = "(x: u8) -> u8".parse().unwrap();
+        let check = |id: &str, text: &str, f: fn(u64) -> u64| {
+            let cases: Vec<_> = (0..=255)
+                .map(|x| ok_case("clamp", vec![Value::UInt(x)], Value::UInt(f(x))))
+                .collect();
+            let clauses = infer_candidates(&sig, &cases);
+            assert!(clauses.iter().any(|c| c.id == id && c.text() == text));
+            verify_sound_against_cases(&sig, &cases, &clauses).unwrap();
+            let pin = compute_pinning(&sig, &cases, &clauses);
+            assert_eq!((pin.pinned, pin.total), (256, 256));
+        };
+        check("min_x_100", "result ≡ min x 100", |x| x.min(100));
+        check("max_x_10", "result ≡ max x 10", |x| x.max(10));
+    }
+
+    #[test]
+    fn clamps_skip_projections_and_mismatched_widths() {
+        let sig: Sig = "(x: u8, y: u16) -> u8".parse().unwrap();
+        // Both min x 100 and min y 100 fit, but x is unchanged and y is wider.
+        let cases = vec![
+            ok_case("f", vec![Value::UInt(1), Value::UInt(1)], Value::UInt(1)),
+            ok_case(
+                "f",
+                vec![Value::UInt(100), Value::UInt(200)],
+                Value::UInt(100),
+            ),
+        ];
+        let clauses = infer_candidates(&sig, &cases);
+        for id in ["min_x_100", "max_x_1", "min_y_100"] {
+            assert!(clauses.iter().all(|c| c.id != id), "unexpected clamp {id}");
+        }
+        verify_sound_against_cases(&sig, &cases, &clauses).unwrap();
+        assert_eq!(compute_pinning(&sig, &cases, &clauses).pinned, 2);
+    }
+
+    #[test]
     fn no_falsified_template_is_emitted() {
         let sig: Sig = "(x: u8, y: u8) -> u8".parse().unwrap();
-        // Wrapping-style function that violates max, min, projections, constants, bounds, and ⊎.
+        // Only the observed constant bounds hold across all three cases.
         let cases = vec![
             ok_case("f", vec![Value::UInt(10), Value::UInt(20)], Value::UInt(15)),
             ok_case("f", vec![Value::UInt(20), Value::UInt(10)], Value::UInt(5)),
             ok_case("f", vec![Value::UInt(0), Value::UInt(0)], Value::UInt(99)),
         ];
         let clauses = infer_candidates(&sig, &cases);
-        assert!(clauses.is_empty(), "unexpected clauses: {clauses:?}");
+        assert_eq!(
+            clauses
+                .iter()
+                .map(|c| (c.id.as_str(), c.text()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("result_le_99", "result ≤ 99"),
+                ("result_ge_5", "5 ≤ result")
+            ]
+        );
+        verify_sound_against_cases(&sig, &cases, &clauses).unwrap();
+        assert_eq!(compute_pinning(&sig, &cases, &clauses).pinned, 0);
 
         // Empty recording emits nothing.
         assert!(infer_candidates(&sig, &[]).is_empty());
