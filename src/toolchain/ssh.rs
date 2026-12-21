@@ -443,6 +443,7 @@ impl Drop for SshStage {
 mod tests {
     use super::*;
     use crate::manifest::Checked;
+    use crate::model::Value;
     use crate::scaffold;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -526,6 +527,114 @@ mod tests {
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         path
+    }
+
+    fn can_run_proxy() -> bool {
+        // RUN_HARNESS needs both coproc (Bash 4) and named file descriptors (4.1).
+        if Command::new("bash")
+            .args(["-ec", "coproc true\nexec {send}>&1"])
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return true;
+        }
+        eprintln!("skipped: SSH replay needs Bash 4.1 or newer");
+        false
+    }
+
+    #[test]
+    fn replay_restarts_the_harness_after_signals_and_timeout() {
+        if !can_run_proxy() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = worker(temp.path());
+        config.timeout_s = 2;
+        let mut ssh = Ssh::new(&config).unwrap();
+        ssh.connection.binary = mock_ssh(temp.path()).into();
+        let plan = ssh.plan(&workspace(temp.path())).unwrap();
+        let output = plan
+            .connection
+            .capture(&plan.stage_argv(), Some(plan.archive.clone()))
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let staged = SshStage {
+            plan,
+            config,
+            mode: Some(BuildMode::Unproved),
+        };
+        let binary = staged
+            .plan
+            .remote_dir
+            .join("build/bazel-bin/harness/harness.fast");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(
+            &binary,
+            r#"#!/bin/sh
+while IFS= read -r input; do
+    case "$input" in
+        1) kill -ILL "$$" ;;
+        2) kill -TRAP "$$" ;;
+        3) exec sleep 5 ;;
+        *) echo "ok $input" ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let cases = ["10", "1", "11", "2", "12", "3", "13"].map(str::to_owned);
+        assert_eq!(
+            staged.run_cases(&cases, ScalarType::U8).unwrap(),
+            [
+                PortOutcome::Ok(Value::UInt(10)),
+                PortOutcome::Abort,
+                PortOutcome::Ok(Value::UInt(11)),
+                PortOutcome::Overflow,
+                PortOutcome::Ok(Value::UInt(12)),
+                PortOutcome::Timeout,
+                PortOutcome::Ok(Value::UInt(13)),
+            ]
+        );
+
+        // A local deadline also yields Timeout. Check the proxy's own exit code.
+        let argv = staged.plan.replay_argv(&BuildMode::Unproved).unwrap();
+        let output = staged
+            .plan
+            .connection
+            .capture_within(&argv, Some(b"3\n".to_vec()), Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(output.status.code(), Some(124), "{output:?}");
+    }
+
+    #[test]
+    fn an_unproved_build_runs_the_harness_bazel_created() {
+        if !can_run_proxy() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut ssh = Ssh::new(&worker(temp.path())).unwrap();
+        let bazel = r#"set -eu
+for arg; do
+    case $arg in
+        --symlink_prefix=*) prefix=${arg#*=} ;;
+    esac
+done
+mkdir -p "${prefix}bin/harness"
+binary="${prefix}bin/harness/harness.fast"
+cat > "$binary" <<'EOF'
+#!/bin/sh
+while read -r x y; do echo "ok $((x + y))"; done
+EOF
+chmod 755 "$binary""#;
+        ssh.connection.binary = mock_ssh_with_bazel(temp.path(), bazel).into();
+        let mut staged = ssh.stage(&workspace(temp.path())).unwrap();
+        let report = staged.build(BuildMode::Unproved).unwrap();
+        assert!(report.success, "{report:?}");
+        assert_eq!(
+            staged.run_cases(&["20 22".into()], ScalarType::U8).unwrap(),
+            [PortOutcome::Ok(Value::UInt(42))]
+        );
     }
 
     #[test]
