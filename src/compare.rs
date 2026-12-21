@@ -14,7 +14,7 @@ use crate::model::{
 };
 use crate::report::{Behavior, NOT_PROVED, Report, Verification};
 use crate::scaffold::WORKSPACE_DIR;
-use crate::toolchain::{self, BuildMode, BuildReport, Staged, WorkerUnavailable};
+use crate::toolchain::{self, BuildMode, BuildReport, Staged, Toolchain, WorkerUnavailable};
 use crate::{contract, prove, record};
 
 /// The observed port outcome for one recorded or held-out case.
@@ -127,12 +127,42 @@ fn compare(global: &Global, args: &CompareArgs, output: &mut impl Write) -> Resu
     if args.proved && worker.config.kind != WorkerKind::Fake {
         worker.config.proof_pin()?;
     }
+    let comparison = Comparison {
+        proved: args.proved,
+        sig: &manifest.sig,
+        cases: selected,
+        first_line,
+    };
+    compare_with(
+        dir,
+        comparison,
+        worker.config.kind,
+        &*toolchain,
+        global.json,
+        output,
+    )
+}
+
+struct Comparison<'a> {
+    proved: bool,
+    sig: &'a Sig,
+    cases: &'a [Case],
+    first_line: usize,
+}
+
+fn compare_with(
+    dir: &Path,
+    args: Comparison<'_>,
+    worker: WorkerKind,
+    toolchain: &dyn Toolchain,
+    json: bool,
+    output: &mut impl Write,
+) -> Result<i32> {
     let mode = if args.proved {
         BuildMode::Proved
     } else {
         BuildMode::Unproved
     };
-    let worker = worker.config.kind;
     // A real proved build is bound to the project as staged: contracts and workspace.
     let snapshot = if mode == BuildMode::Proved && worker != WorkerKind::Fake {
         Some(prove::project_fingerprint(dir)?)
@@ -146,19 +176,16 @@ fn compare(global: &Global, args: &CompareArgs, output: &mut impl Write) -> Resu
         .and_then(|dir| toolchain.stage(&dir.join(WORKSPACE_DIR)));
     let mut staged = match staged {
         Ok(staged) => staged,
-        Err(error) if error_code(&error, EXIT_FAIL) == EXIT_WORKER => {
-            return Err(error.context("staging the workspace"));
-        }
         // A port the toolchain cannot stage fails the comparison, as a failed build does.
         Err(error) => {
+            let code = error_code(&error, EXIT_FAIL);
+            let report = (code == EXIT_FAIL)
+                .then(|| Report::new(Behavior::Fail, verification(worker, mode, None, None)));
             return write_error(
                 output,
-                global.json,
-                EXIT_FAIL,
-                Some(Report::new(
-                    Behavior::Fail,
-                    verification(worker, mode, None, None),
-                )),
+                json,
+                code,
+                report,
                 &format!("staging the workspace: {error:#}"),
             );
         }
@@ -170,37 +197,25 @@ fn compare(global: &Global, args: &CompareArgs, output: &mut impl Write) -> Resu
     if !build.success {
         report.verification = verification(worker, mode, Some(&build), None);
         let error = format!("harness build failed\n{}", build.log.trim_end());
-        return write_error(
-            output,
-            global.json,
-            EXIT_FAIL,
-            Some(report),
-            error.trim_end(),
-        );
+        return write_error(output, json, EXIT_FAIL, Some(report), error.trim_end());
     }
     // Contracts are read only for a real proved build, the one status they decide.
     let accepted = match &snapshot {
         Some(snapshot) if build.real_proved => match accepted_and_frozen(dir, snapshot) {
             Ok(accepted) => Some(accepted),
             Err(error) => {
-                return write_error(
-                    output,
-                    global.json,
-                    EXIT_FAIL,
-                    Some(report),
-                    &format!("{error:#}"),
-                );
+                return write_error(output, json, EXIT_FAIL, Some(report), &format!("{error:#}"));
             }
         },
         _ => None,
     };
     report.verification = verification(worker, mode, Some(&build), accepted);
-    let results = match replay(&*staged, &manifest.sig, selected) {
+    let results = match replay(&*staged, args.sig, args.cases) {
         Ok(results) => results,
         Err(error) => {
             return write_error(
                 output,
-                global.json,
+                json,
                 error_code(&error, EXIT_FAIL),
                 Some(report),
                 &format!("replaying cases: {error:#}"),
@@ -212,14 +227,14 @@ fn compare(global: &Global, args: &CompareArgs, output: &mut impl Write) -> Resu
         .iter()
         .enumerate()
         .find(|(_, result)| !result.matches())
-        .map(|(index, result)| (first_line + index, result));
+        .map(|(index, result)| (args.first_line + index, result));
     report.behavior = if first_mismatch.is_none() {
         Behavior::Pass
     } else {
         Behavior::Fail
     };
 
-    if global.json {
+    if json {
         let mut data = report_json(report)?;
         data["matched"] = json!(matched);
         data["total"] = json!(results.len());
@@ -344,8 +359,10 @@ fn report_json(report: Report) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::fs;
     use std::path::PathBuf;
+    use std::rc::Rc;
 
     use clap::Parser;
     use tempfile::TempDir;
@@ -353,9 +370,12 @@ mod tests {
     use super::*;
     use crate::cli::{Cli, Command, RecordArgs, ScaffoldArgs};
     use crate::manifest::{Checked, MANIFEST_FILE};
-    use crate::model::{CONTRACTS_FILE, Clause, ClauseKind, ContractSet};
+    use crate::model::{
+        CONTRACTS_FILE, Clause, ClauseKind, ContractSet, ScalarType, Value as Scalar,
+    };
     use crate::report::SIMULATED;
     use crate::scaffold::{self, PORT_LIB};
+    use crate::selftest::Project;
 
     fn examples() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("examples")
@@ -661,7 +681,7 @@ mod tests {
 
     #[test]
     fn a_proved_build_vouches_only_for_frozen_clauses_unchanged_since_staging() {
-        let project = crate::selftest::Project::max().unwrap();
+        let project = Project::max().unwrap();
         let dir = project.path();
         let before = prove::project_fingerprint(dir).unwrap();
         // Nothing accepted: the build has nothing to prove.
@@ -695,19 +715,168 @@ mod tests {
         );
     }
 
-    #[test]
-    fn proved_status_requires_the_flag_and_a_successful_real_proved_build() {
-        let mut build = BuildReport {
+    fn successful_build(real_proved: bool) -> BuildReport {
+        BuildReport {
             success: true,
             log: String::new(),
             open_goals: String::new(),
-            real_proved: true,
+            real_proved,
             build_id: String::new(),
             checked: Some(Checked::Off),
             revision: None,
             compiler: None,
             prechecked: None,
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Mock {
+        real_proved: bool,
+        edit: Option<PathBuf>,
+        unavailable: bool,
+        modes: Rc<RefCell<Vec<BuildMode>>>,
+        replayed: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Mock {
+        fn proved() -> Self {
+            Self {
+                real_proved: true,
+                ..Self::default()
+            }
+        }
+    }
+
+    impl Toolchain for Mock {
+        fn stage(&self, _workspace: &Path) -> Result<Box<dyn Staged>> {
+            if self.unavailable {
+                return Err(WorkerUnavailable("worker offline".into()).into());
+            }
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    impl Staged for Mock {
+        fn build(&mut self, mode: BuildMode) -> Result<BuildReport> {
+            self.modes.borrow_mut().push(mode);
+            if let Some(file) = &self.edit {
+                fs::write(file, "pub fn later() -> u8 { 0 }\n")?;
+            }
+            Ok(successful_build(self.real_proved))
+        }
+
+        fn run_cases(&self, lines: &[String], result: ScalarType) -> Result<Vec<Outcome>> {
+            assert_eq!(result, ScalarType::U8);
+            self.replayed.borrow_mut().extend_from_slice(lines);
+            Ok(lines
+                .iter()
+                .map(|line| {
+                    let max = line
+                        .split_whitespace()
+                        .map(|word| word.parse::<u64>().unwrap())
+                        .max()
+                        .unwrap();
+                    Outcome::Ok(Scalar::UInt(max))
+                })
+                .collect())
+        }
+    }
+
+    fn compare_proved(dir: &Path, worker: WorkerKind, mock: &Mock) -> (i32, Value) {
+        let manifest = Manifest::load(dir).unwrap();
+        let cases = read_cases(&dir.join(CASES_FILE)).unwrap();
+        let args = Comparison {
+            proved: true,
+            sig: &manifest.sig,
+            cases: &cases,
+            first_line: 1,
         };
+        let mut output = Vec::new();
+        let code = compare_with(dir, args, worker, mock, true, &mut output).unwrap();
+        (code, serde_json::from_slice(&output).unwrap())
+    }
+
+    fn accepted() -> Project {
+        let project = Project::max().unwrap();
+        project.accept().unwrap();
+        project
+    }
+
+    #[test]
+    fn compare_proved_replays_every_case_and_proves_frozen_clauses() {
+        let project = accepted();
+        let cases = read_cases(&project.path().join(CASES_FILE)).unwrap();
+        let lines: Vec<_> = cases.iter().map(|case| wire_args(&case.args)).collect();
+        let mock = Mock::proved();
+        let (code, data) = compare_proved(project.path(), WorkerKind::Local, &mock);
+        assert_eq!(code, EXIT_PASS, "{data}");
+        assert_eq!(data["verification"], "proved");
+        assert_eq!(data["matched"], cases.len());
+        assert_eq!(data["total"], cases.len());
+        assert_eq!(*mock.modes.borrow(), [BuildMode::Proved]);
+        assert_eq!(*mock.replayed.borrow(), lines);
+    }
+
+    #[test]
+    fn compare_proved_without_accepted_clauses_is_built() {
+        let project = Project::max().unwrap();
+        let (code, data) = compare_proved(project.path(), WorkerKind::Local, &Mock::proved());
+        assert_eq!(code, EXIT_PASS, "{data}");
+        assert_eq!(data["verification"], "built");
+    }
+
+    #[test]
+    fn compare_proved_without_a_real_proof_fails_verification_only() {
+        let project = accepted();
+        let (code, data) = compare_proved(project.path(), WorkerKind::Local, &Mock::default());
+        assert_eq!(code, EXIT_PASS, "{data}");
+        assert_eq!(data["behavior"], "pass");
+        assert_eq!(data["verification"], "failed");
+    }
+
+    #[test]
+    fn compare_proved_rejects_a_workspace_changed_during_the_build() {
+        let project = accepted();
+        let mock = Mock {
+            edit: Some(project.path().join("rattle/port/src/later.rt")),
+            ..Mock::proved()
+        };
+        let (code, data) = compare_proved(project.path(), WorkerKind::Local, &mock);
+        assert_eq!(code, EXIT_FAIL, "{data}");
+        assert_eq!(data["verification"], "failed");
+        assert!(
+            data["error"]
+                .as_str()
+                .unwrap()
+                .contains("changed during the build")
+        );
+        assert!(mock.replayed.borrow().is_empty());
+    }
+
+    #[test]
+    fn compare_proved_on_fake_is_simulated_even_if_the_build_claims_proof() {
+        let project = accepted();
+        let (code, data) = compare_proved(project.path(), WorkerKind::Fake, &Mock::proved());
+        assert_eq!(code, EXIT_PASS, "{data}");
+        assert_eq!(data["verification"], "simulated");
+    }
+
+    #[test]
+    fn compare_proved_exits_three_when_staging_loses_the_worker() {
+        let project = accepted();
+        let mock = Mock {
+            unavailable: true,
+            ..Mock::default()
+        };
+        let (code, data) = compare_proved(project.path(), WorkerKind::Local, &mock);
+        assert_eq!(code, EXIT_WORKER, "{data}");
+        assert_eq!(data["error"], "staging the workspace: worker offline");
+        assert!(mock.modes.borrow().is_empty());
+    }
+
+    #[test]
+    fn proved_status_requires_the_flag_and_a_successful_real_proved_build() {
+        let mut build = successful_build(true);
         let local = |mode, build: &BuildReport, accepted| {
             verification(WorkerKind::Local, mode, Some(build), accepted)
         };
