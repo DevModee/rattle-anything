@@ -1341,23 +1341,28 @@ mod tests {
 
         // A local worker pointing at a missing rattle_root -> WorkerUnavailable (exit 3).
         // It is named with --worker, which RATTLE_ANYTHING_WORKER cannot override.
-        let manifest_path = temp.path().join(crate::manifest::MANIFEST_FILE);
-        let mut manifest_text = fs::read_to_string(&manifest_path).unwrap();
-        manifest_text.push_str(
-            "\n[workers.unavailable]\nkind = \"local\"\nrattle_root = \"/nonexistent/rattle-root\"\nchecked = \"take\"\nrattle_rev = \"0123456789abcdef0123456789abcdef01234567\"\n",
-        );
-        fs::write(&manifest_path, manifest_text).unwrap();
+        // Unix-only: local workers target Linux, and manifest validation restricts
+        // rattle_root to [A-Za-z0-9._/-]+ (rejecting Windows drive colons before lookup).
+        #[cfg(unix)]
+        {
+            let manifest_path = temp.path().join(crate::manifest::MANIFEST_FILE);
+            let mut manifest_text = fs::read_to_string(&manifest_path).unwrap();
+            manifest_text.push_str(
+                "\n[workers.unavailable]\nkind = \"local\"\nrattle_root = \"/nonexistent/rattle-root\"\nchecked = \"take\"\nrattle_rev = \"0123456789abcdef0123456789abcdef01234567\"\n",
+            );
+            fs::write(&manifest_path, manifest_text).unwrap();
 
-        let cli = Cli::try_parse_from([
-            "rattle-anything",
-            "-C",
-            temp.path().to_str().unwrap(),
-            "--worker",
-            "unavailable",
-            "prove",
-        ])
-        .unwrap();
-        assert_eq!(dispatch(&cli).unwrap(), EXIT_WORKER);
+            let cli = Cli::try_parse_from([
+                "rattle-anything",
+                "-C",
+                temp.path().to_str().unwrap(),
+                "--worker",
+                "unavailable",
+                "prove",
+            ])
+            .unwrap();
+            assert_eq!(dispatch(&cli).unwrap(), EXIT_WORKER);
+        }
 
         // Checked::Take is printed in both text and JSON reports when a real build runs.
         let mock_take = MockToolchain {

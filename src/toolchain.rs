@@ -566,6 +566,7 @@ impl TempDir {
             .with_context(|| format!("resolving {}", parent.display()))?;
         let id = format!("rattle-anything-{}", nonce());
         let path = parent.join(&id);
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -1098,8 +1099,10 @@ fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::model::{Value, wire_args};
 
+    #[cfg(unix)]
     fn facts() -> WorkerFacts {
         WorkerFacts {
             revision: "0".repeat(40),

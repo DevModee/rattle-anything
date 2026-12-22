@@ -54,7 +54,7 @@ if any(count != 1 for count in listed.values()) or any(count != 1 for count in h
 if errors:
     sys.exit('\n'.join(errors))
 PY
-package_list=$(cargo package --list --allow-dirty)
+package_list=$(cargo package --list --allow-dirty | tr -d '\r' | tr '\\' '/')
 for required in LICENSE LICENSES/Apache-2.0.txt THIRD_PARTY_NOTICES.md; do
     if ! printf '%s\n' "$package_list" | grep -Fx "$required" >/dev/null; then
         printf 'missing package file: %s\n' "$required" >&2
